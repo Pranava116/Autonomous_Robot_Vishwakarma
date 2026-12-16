@@ -1,0 +1,10 @@
+# Rover code: large/generated/local files
+*.onnx
+models/
+__pycache__/
+*.pyc
+.DS_Store
+phone-sensor/brain/motor_calib.json
+*.log
+venv/
+rover-env/

@@ -1,0 +1,17 @@
+# Starts phone_link.py at every Pi boot and restarts it if it ever exits.
+# Install (once):
+#   sudo cp phone-link.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now phone-link
+# Logs: journalctl -u phone-link -f
+[Unit]
+Description=MINUSZERO phone sensor link
+After=network.target
+
+[Service]
+User=pi
+ExecStart=/usr/bin/python3 -u /home/pi/phone-sensor/pi/phone_link.py --link usb
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
