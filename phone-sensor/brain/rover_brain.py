@@ -879,7 +879,15 @@ class Recorder:
 
 
 def stdin_reader(q):
-    for line in sys.stdin:
+    try:
+        import readline  # noqa: F401  (arrow keys + command history when typing)
+    except ImportError:
+        pass
+    while True:
+        try:
+            line = input()
+        except (EOFError, OSError):
+            break
         q.put(line)
 
 

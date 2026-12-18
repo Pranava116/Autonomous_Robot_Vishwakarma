@@ -50,20 +50,20 @@ button{font-size:17px;font-weight:600;border:0;border-radius:8px;padding:12px 20
 </div>
 <div id="rec"></div>
 <script>
-function cmd(c){fetch('/cmd?c='+c,{method:'POST'}).then(r=>r.text()).then(t=>{msg.textContent=t;setTimeout(()=>msg.textContent='',2500)})}
+function cmd(c){fetch('/cmd?c='+c,{method:'POST'}).then(r=>r.text()).then(t=>{document.getElementById('msg').textContent=t;setTimeout(()=>document.getElementById('msg').textContent='',2500)})}
 function pic(id,name){const im=document.getElementById(id);const n=new Image();
  n.onload=()=>{im.src=n.src};n.src='/view/'+name+'?t='+Date.now()}
 setInterval(()=>{pic('i_lidar','lidar.jpg');pic('i_depth','depth.jpg')},400);
 setInterval(()=>pic('i_phone','phone.jpg'),1000);
 setInterval(()=>fetch('/status.json').then(r=>r.json()).then(s=>{
  const age=s.time?(Date.now()/1000-s.time).toFixed(1):'?';
- status.textContent=(s.mission?('MISSION: '+s.mission+'\\n'):'IDLE\\n')+(s.status||'')+
+ document.getElementById('status').textContent=(s.mission?('MISSION: '+s.mission+'\\n'):'IDLE\\n')+(s.status||'')+
    (s.pose?('\\nposition x '+s.pose[0]+'  y '+s.pose[1]+' m  heading '+s.pose[2]+' deg'):'')+
    '\\nrecording: '+(s.rec_dir||'-')+'   (status '+age+' s old)';
- pf.innerHTML=(!s.preflight_ok&&s.preflight)?('<tr><td colspan=3><b>PREFLIGHT, nothing moves yet</b></td></tr>'+
+ document.getElementById('pf').innerHTML=(!s.preflight_ok&&s.preflight)?('<tr><td colspan=3><b>PREFLIGHT, nothing moves yet</b></td></tr>'+
    s.preflight.map(p=>'<tr><td class="'+(p[1]?'ok':'bad')+'">'+(p[1]?'OK':'--')+'</td><td>'+p[0]+'</td><td>'+p[2]+'</td></tr>').join('')):'';
-}).catch(()=>{status.textContent='rover not answering (brain not running?)'}),700);
-function recs(){fetch('/recordings').then(r=>r.text()).then(t=>rec.innerHTML=t)}
+}).catch(()=>{document.getElementById('status').textContent='rover not answering (brain not running?)'}),700);
+function recs(){fetch('/recordings').then(r=>r.text()).then(t=>document.getElementById('rec').innerHTML=t)}
 recs();setInterval(recs,15000);
 </script></body></html>"""
 

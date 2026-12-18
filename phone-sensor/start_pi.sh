@@ -17,6 +17,7 @@ if [ -z "$TMUX" ] && [ -z "$NO_TMUX" ] && command -v tmux >/dev/null; then
 fi
 source ~/rover-env/bin/activate
 source ./rover.conf
+export PYTHONUNBUFFERED=1                 # logs appear live
 MODE=${1:-run}
 VIEW=/dev/shm/minuszero
 mkdir -p "$VIEW" && rm -f "$VIEW"/*.jpg "$VIEW"/status.json
@@ -56,10 +57,10 @@ python3 pi/phone_link.py --link usb > "$REC/phone_link.log" 2>&1 &
 sleep 8
 python3 depth/depth_node.py --no-window --model "depth/models/$DEPTH_MODEL" --size "$DEPTH_SIZE" --threads "$DEPTH_THREADS" \
   --cam-height "$CAM_HEIGHT" --tof-down "$TOF_DOWN" --tof-tilt "$TOF_TILT" --tof-col-sign "$TOF_COL_SIGN" \
-  --fwd-img 127.0.0.1:5018 --view-jpg "$VIEW/depth.jpg" > "$REC/depth_node.log" 2>&1 &
+  --fwd-img 127.0.0.1:5018 --view-hz 1 --view-jpg "$VIEW/depth.jpg" > "$REC/depth_node.log" 2>&1 &
 python3 tof/tof_bridge.py --quiet > "$REC/tof_bridge.log" 2>&1 &     # finds the sensor ESP32
 sleep 6                                                               # let it take its USB port first
-python3 mac/phone_viewer.py --mode rover --view-jpg "$VIEW/phone.jpg" > "$REC/phone_viewer.log" 2>&1 &
+python3 mac/phone_viewer.py --mode rover --view-hz 0.3 --view-jpg "$VIEW/phone.jpg" > "$REC/phone_viewer.log" 2>&1 &
 
 EXTRA=()
 case "$MODE" in

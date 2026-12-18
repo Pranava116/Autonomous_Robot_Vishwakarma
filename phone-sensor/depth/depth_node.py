@@ -51,8 +51,9 @@ def write_jpg(path, img, width=None):
 
 
 def parse_image_packet(d):
-    """'I' packet from the app -> dict, or None."""
-    if len(d) < 69 or d[0:1] != b"I":
+    """'I' packet (camera JPEG) or 'J' packet (depth computed on the phone) -> dict, or None."""
+    kind = d[0:1]
+    if len(d) < 69 or kind not in (b"I", b"J"):
         return None
     ts = struct.unpack_from("<q", d, 1)[0]
     pose = np.array(struct.unpack_from("<7f", d, 9), np.float64)
@@ -61,9 +62,15 @@ def parse_image_packet(d):
     off = 59
     pts = np.frombuffer(d, "<f4", n * 4, off).reshape(-1, 4).astype(np.float64) if n else np.zeros((0, 4))
     off += n * 16
+    if kind == b"J":
+        dw, dh = struct.unpack_from("<2H", d, off)
+        lo, hi = struct.unpack_from("<2f", d, off + 4)
+        q = np.frombuffer(d, "<u2", dw * dh, off + 12).astype(np.float32)
+        depth = (lo + q * np.float32((hi - lo) / 65535.0)).reshape(dh, dw)
+        return dict(ts=ts, t=pose[:3], q=pose[3:], K=(fx, fy, cx, cy), w=w, h=h, pts=pts, jpeg=None, depth=depth)
     jl = struct.unpack_from("<i", d, off)[0]
     jpeg = np.frombuffer(d, np.uint8, jl, off + 4)
-    return dict(ts=ts, t=pose[:3], q=pose[3:], K=(fx, fy, cx, cy), w=w, h=h, pts=pts, jpeg=jpeg)
+    return dict(ts=ts, t=pose[:3], q=pose[3:], K=(fx, fy, cx, cy), w=w, h=h, pts=pts, jpeg=jpeg, depth=None)
 
 
 def quat_to_R(q):
@@ -240,6 +247,8 @@ class Latest:
         self.lock = threading.Lock()
         self.pkt = None
         self.n_rx = 0
+        self.last_jpeg = None                   # newest camera picture (shown with the phone's depth)
+        self.t_phone = 0.0                      # last time the phone sent its own depth
         threading.Thread(target=self.run, daemon=True).start()
 
     def run(self):
@@ -253,8 +262,16 @@ class Latest:
             p = parse_image_packet(d)
             if p:
                 with self.lock:
-                    self.pkt = p
-                    self.n_rx += 1
+                    if p["depth"] is not None:          # the phone ran the model: use that
+                        p["jpeg"] = self.last_jpeg
+                        self.t_phone = time.time()
+                        self.pkt = p
+                        self.n_rx += 1
+                    else:
+                        self.last_jpeg = p["jpeg"]
+                        if time.time() - self.t_phone > 2.0:   # no depth from the phone: run the model here
+                            self.pkt = p
+                            self.n_rx += 1
 
     def take(self):
         with self.lock:
@@ -438,12 +455,21 @@ def patch_median(img, u, v, r, positive=True):
 
 def process(pkt, model, args):
     """One frame -> result dict (metric depth map, points for the map, stats)."""
-    bgr = cv2.imdecode(pkt["jpeg"], cv2.IMREAD_COLOR)
-    if bgr is None:
-        return None
     t, R, K = pkt["t"], quat_to_R(pkt["q"]), pkt["K"]
-    m = model(bgr)
-    res = dict(bgr=bgr, model=m, D=None, fit=None, n_pts=0, center=None)
+    if pkt.get("depth") is not None:                    # depth already computed on the phone
+        w, h = int(pkt["w"]), int(pkt["h"])
+        bgr = cv2.imdecode(pkt["jpeg"], cv2.IMREAD_COLOR) if pkt["jpeg"] is not None else None
+        if bgr is None:
+            bgr = np.full((h, w, 3), 50, np.uint8)
+        elif bgr.shape[1] != w or bgr.shape[0] != h:
+            bgr = cv2.resize(bgr, (w, h))
+        m = cv2.resize(pkt["depth"], (w, h), interpolation=cv2.INTER_LINEAR)
+    else:
+        bgr = cv2.imdecode(pkt["jpeg"], cv2.IMREAD_COLOR)
+        if bgr is None:
+            return None
+        m = model(bgr)
+    res = dict(bgr=bgr, model=m, D=None, fit=None, n_pts=0, center=None, phone=pkt.get("depth") is not None)
 
     pts = pkt["pts"]
     res["n_rx"] = len(pts)
@@ -827,7 +853,7 @@ def main():
         n += 1
         if args.view_jpg and time.time() - t_view > 1.0 / args.view_hz:   # headless: picture for the web page
             t_view = time.time()
-            write_jpg(args.view_jpg, draw(res, fps, model.name_short), 640)
+            write_jpg(args.view_jpg, draw(res, fps, "depth ON PHONE" if res.get("phone") else model.name_short), 640)
         if args.no_window:
             if time.time() - t_last > 2:
                 t_last = time.time()
@@ -841,7 +867,7 @@ def main():
                       f"ARCore pts sent {res.get('n_rx', 0)} conf ok {res.get('n_conf', 0)} in view {res['n_pts']}",
                       flush=True)
         else:
-            cv2.imshow("MINUSZERO depth", draw(res, fps, model.name_short))
+            cv2.imshow("MINUSZERO depth", draw(res, fps, "depth ON PHONE" if res.get("phone") else model.name_short))
             if n == 1:
                 cv2.setMouseCallback("MINUSZERO depth", on_mouse)
             if cv2.waitKey(1) & 0xFF == ord("q"):

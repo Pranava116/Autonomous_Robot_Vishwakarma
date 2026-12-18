@@ -43,6 +43,7 @@ import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.content.Intent
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
@@ -131,6 +132,15 @@ class MainActivity : AppCompatActivity(), GLSurfaceView.Renderer {
     private var imagesSent = 0L
     private val imgPeriodNs = 250_000_000L          // 4 frames per second
 
+    // depth model ON THE PHONE (v5): the Pi then only has to scale it with the 8x8 sensor
+    private val depthExecutor = Executors.newSingleThreadExecutor()
+    private val depthBusy = AtomicBoolean(false)
+    @Volatile private var phoneDepth: PhoneDepth? = null
+    @Volatile private var depthOn = true                // Pi can send "DEPTH 0" / "DEPTH 1"
+    @Volatile private var depthMs = 0f
+    @Volatile private var depthSent = 0L
+    @Volatile private var depthInfo = "phone depth: loading model..."
+
     // stats
     private var lastCloudNs = 0L
     private var posesSent = 0L
@@ -151,6 +161,15 @@ class MainActivity : AppCompatActivity(), GLSurfaceView.Renderer {
         prefs = getSharedPreferences("sensor", MODE_PRIVATE)
         ipField.setText(prefs.getString("ip", "192.168.1.102"))
         startCommandListener()
+        depthExecutor.execute {                        // load the depth model in the background
+            depthInfo = try {
+                val pd = PhoneDepth(this, "depth.onnx", 168)
+                phoneDepth = pd
+                "phone depth: ${pd.info}"
+            } catch (e: Throwable) {
+                "phone depth: OFF (no assets/depth.onnx? ${e.javaClass.simpleName}) -> Pi runs the model"
+            }
+        }
 
         glView.preserveEGLContextOnPause = true
         glView.setEGLContextClientVersion(2)
@@ -222,6 +241,7 @@ class MainActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                     when (parts[0].uppercase()) {
                         "START" -> startStreaming(pk.address, parts.getOrNull(1)?.toIntOrNull() ?: 5005)
                         "STOP" -> stopStreaming()
+                        "DEPTH" -> depthOn = parts.getOrNull(1) != "0"
                     }
                     val reply = "PONG ${if (streaming) 1 else 0} ${lastState.name} $posesSent $markerFixes"
                     val out = reply.toByteArray()
@@ -429,6 +449,10 @@ class MainActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             ) {
                 lastImgNs = ts
                 sendImage(frame, ts, toStart)
+            } else if (toStart != null && state == TrackingState.TRACKING && depthOn &&
+                phoneDepth != null && !depthBusy.get()
+            ) {
+                sendDepth(frame, ts, toStart)              // as fast as the phone can run the model
             }
         }
 
@@ -440,10 +464,13 @@ class MainActivity : AppCompatActivity(), GLSurfaceView.Renderer {
                 String.format("marker: %d fixes, last drift fixed %.2f m", markerFixes, lastDriftFixed)
             else if (markerRef != null) "marker: home set" else markerInfo
             val txt = String.format(
-                "%s %s\nx=%.2f  z=%.2f m   from start %.2f m\n%s\n%s\nposes %d · clouds %d · images %d · %s\nremote control: UDP %d",
+                "%s %s\nx=%.2f  z=%.2f m   from start %.2f m\n%s\n%s\nposes %d · clouds %d · images %d · %s\nremote control: UDP %d\n%s",
                 state.name, if (state == TrackingState.TRACKING) "" else "(${reason.name})",
                 p.tx(), p.tz(), hypot(p.tx(), p.tz()), mk, cameraInfo, posesSent, cloudsSent, imagesSent,
-                if (streaming) "STREAMING to ${target?.hostAddress}" else "not streaming", cmdPort
+                if (streaming) "STREAMING to ${target?.hostAddress}" else "not streaming", cmdPort,
+                if (phoneDepth != null && depthMs > 0f)
+                    String.format("%s · %.1f fps · sent %d", depthInfo, 1000f / depthMs, depthSent)
+                else depthInfo
             )
             runOnUiThread { statusView.text = txt }
         }
@@ -551,6 +578,76 @@ class MainActivity : AppCompatActivity(), GLSurfaceView.Renderer {
             } catch (_: Exception) {
             } finally {
                 imgBusy.set(false)
+            }
+        }
+    }
+
+    /**
+     * Runs the depth model on this frame (background thread) and sends a 'J' packet to UDP 5008:
+     * the same header as 'I' (ts, camera pose, intrinsics, w, h, points) then
+     * dw, dh (uint16), lo, hi (float32), dw*dh uint16 depth values (value = lo + q * (hi - lo) / 65535).
+     */
+    private fun sendDepth(frame: com.google.ar.core.Frame, ts: Long, toStart: Pose) {
+        val pd = phoneDepth ?: return
+        val cam = frame.camera
+        val camPose = toStart.compose(cam.pose)
+        val intr = cam.imageIntrinsics
+        val f = intr.focalLength
+        val c = intr.principalPoint
+        val grabbed: Triple<ByteArray, Int, Int> = try {
+            frame.acquireCameraImage().use { img -> Triple(yuvToNv21(img), img.width, img.height) }
+        } catch (e: Exception) {
+            return
+        }
+        val (nv21, w, h) = grabbed
+        val pts = ArrayList<Float>()
+        try {
+            frame.acquirePointCloud().use { pc ->
+                val buf = pc.points
+                val base = buf.position()
+                val n = minOf(buf.remaining() / 4, 200)
+                for (i in 0 until n) {
+                    val o = base + i * 4
+                    tmpIn[0] = buf.get(o); tmpIn[1] = buf.get(o + 1); tmpIn[2] = buf.get(o + 2)
+                    toStart.transformPoint(tmpIn, 0, tmpOut, 0)
+                    pts.add(tmpOut[0]); pts.add(tmpOut[1]); pts.add(tmpOut[2]); pts.add(buf.get(o + 3))
+                }
+            }
+        } catch (_: Exception) {
+        }
+        depthBusy.set(true)
+        depthExecutor.execute {
+            try {
+                val t0 = SystemClock.elapsedRealtime()
+                val (d, dw, dh) = pd.run(nv21, w, h)
+                val ms = (SystemClock.elapsedRealtime() - t0).toFloat()
+                depthMs = if (depthMs == 0f) ms else 0.8f * depthMs + 0.2f * ms
+                var lo = Float.MAX_VALUE
+                var hi = -Float.MAX_VALUE
+                for (v in d) { if (v < lo) lo = v; if (v > hi) hi = v }
+                if (hi <= lo) hi = lo + 1e-6f
+                val n = pts.size / 4
+                val bb = ByteBuffer.allocate(1 + 8 + 7 * 4 + 4 * 4 + 2 + 2 + 2 + n * 16 + 4 + 8 + dw * dh * 2)
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                bb.put('J'.code.toByte()).putLong(ts)
+                bb.putFloat(camPose.tx()).putFloat(camPose.ty()).putFloat(camPose.tz())
+                bb.putFloat(camPose.qx()).putFloat(camPose.qy()).putFloat(camPose.qz()).putFloat(camPose.qw())
+                bb.putFloat(f[0]).putFloat(f[1]).putFloat(c[0]).putFloat(c[1])
+                bb.putShort(w.toShort()).putShort(h.toShort()).putShort(n.toShort())
+                for (v in pts) bb.putFloat(v)
+                bb.putShort(dw.toShort()).putShort(dh.toShort()).putFloat(lo).putFloat(hi)
+                val sc = 65535f / (hi - lo)
+                for (v in d) bb.putShort(((v - lo) * sc).toInt().coerceIn(0, 65535).toShort())
+                val dst = target
+                if (dst != null && bb.position() <= 65000) {
+                    val data = bb.array()
+                    socket?.send(DatagramPacket(data, data.size, dst, dataPort + 3))
+                    depthSent++
+                }
+            } catch (e: Throwable) {
+                depthInfo = "phone depth error: ${e.javaClass.simpleName} ${e.message ?: ""}"
+            } finally {
+                depthBusy.set(false)
             }
         }
     }
