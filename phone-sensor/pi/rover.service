@@ -1,0 +1,22 @@
+# Starts the rover when the Pi boots. NOT enabled by default.
+#   sudo cp pi/rover.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#   sudo systemctl enable --now rover      start now and at every boot
+#   sudo systemctl disable --now rover     back to manual
+#   journalctl -u rover -f                 see what it prints
+# Edit User / paths if your user is not "pi". It starts in VIEW mode (motors never move);
+# change "view" to "explore" only when you are sure.
+[Unit]
+Description=MINUSZERO rover
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pi
+WorkingDirectory=/home/pi/phone-sensor
+Environment=NO_TMUX=1
+ExecStart=/bin/bash /home/pi/phone-sensor/start_pi.sh view
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -17,6 +17,7 @@ Close the window to stop. A PNG of the map and a CSV of the path are saved.
 Install: pip install matplotlib numpy
 """
 import argparse
+import os
 import csv
 import math
 import socket
@@ -239,6 +240,8 @@ def main():
     ap.add_argument("--depth-hits", type=int, default=3, help="depth frames needed before a cell is shown")
     ap.add_argument("--headless", type=float, default=0, help="no window: record N seconds, save, exit")
     ap.add_argument("--out", default="phone_map")
+    ap.add_argument("--view-jpg", help="no window: keep writing the map picture here (Pi / web page)")
+    ap.add_argument("--view-hz", type=float, default=1.0)
     args = ap.parse_args()
 
     # height band relative to where tracking started (the phone's own height)
@@ -249,6 +252,27 @@ def main():
 
     print("Listening on UDP port", args.port)
     print("Type this IP into the phone app:", ", ".join(my_ips()) or "run: ipconfig getifaddr en0")
+
+    if args.view_jpg:                                     # Pi: no screen, picture for the web page
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        fig, ax = plt.subplots(figsize=(6.4, 6.4), dpi=100)
+        try:
+            while True:
+                t0 = time.time()
+                try:
+                    draw(ax, rx, args.min_hits)
+                    tmp = args.view_jpg + ".tmp.jpg"
+                    fig.savefig(tmp, format="jpg", dpi=100)
+                    os.replace(tmp, args.view_jpg)
+                except Exception as e:                    # a bad frame must never stop the pose forwarding
+                    print("view:", e, flush=True)
+                time.sleep(max(0.05, 1.0 / args.view_hz - (time.time() - t0)))
+        except KeyboardInterrupt:
+            pass
+        save(rx, args.min_hits, args.out)
+        return
 
     if args.headless:
         time.sleep(args.headless)

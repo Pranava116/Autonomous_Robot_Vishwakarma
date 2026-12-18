@@ -196,3 +196,38 @@ Space in the brain window = stop. Logs: /tmp/depth_node.log /tmp/tof_bridge.log 
 
 Test without the rover:  python3 brain/sim_rover.py --box   and   python3 brain/rover_brain.py --sim
 Tuning flags: --speed 35 --turn-speed 40 --min-speed 25 --max-speed 60 --stop-dist 0.25 --inflate 0.22
+
+## v8: phone + front 8x8 + left/right/back, full exploration
+
+Sensor ESP32 -> upload esp32/sensors4/sensors4.ino
+  FRONT 8x8: SDA 18, SCL 19, 3V3, GND      LEFT: SDA 22, SCL 23      RIGHT: SDA 25, SCL 26      BACK: SDA 32, SCL 33
+  Small sensors: VIN -> ESP VIN (5V), GND -> common GND.   STOP wire: sensor GPIO 27 -> motor P27 (+ GND)
+Check the sensors alone: python3 tof/heatmap_view.py   (r / c keys flip the heat map; put the result in rover.conf)
+
+Measure your rover and fill in rover.conf (camera height, 8x8 below camera, sensor offsets).
+
+Run: ./start_mac.sh            then type: calib (once), move 1, turn 90, explore, home, savemap, stop, quit
+     ./start_mac.sh explore    explores straight away, saves the map in maps/, drives home
+
+What's new
+- The 8x8's 64 true distances scale the phone depth map (under 1 % error in tests, vs about 5-15 % from ARCore dots).
+- The 8x8 also goes straight into the bird's-eye map, and its bottom rows watch for holes in the floor.
+- Left/right keep the rover off walls; back stops reversing before it hits something.
+- explore = frontier exploration: drives to the nearest edge of unknown space, repeats until nothing is left,
+  saves the map (maps/explore_*.png), drives home.
+- Status line every 2 s in the terminal (works headless on the Pi).
+Simulator: python3 brain/sim_rover.py --world explore   +   python3 brain/rover_brain.py --sim --script "explore 8"
+
+## v9: LiDAR-style map + black box
+./view_all.sh   view only (motors never move): camera + depth, phone map, LiDAR-style map. + / - zoom the map.
+./start_mac.sh  driving. Both record into recordings/<date_time>/:
+  camera.mp4 (made when you stop), camera.mjpeg (raw, plays in VLC), frames.csv,
+  log.csv (position, heading, every sensor, motor commands, 10x per second), zones.csv (8x8), map_*.png
+Nothing is ever deleted. Recording pauses when the disk has under 2 GB free.
+Make the video again later: python3 tools/blackbox.py --convert recordings/<folder>
+
+## v10: Raspberry Pi, one command
+See PI_SETUP.md. On the Pi:  bash pi/install.sh   (once), then
+  ./start_pi.sh sim | view | explore [min] | (nothing = type commands)
+Live page http://rover.local:8080 (3 views, STOP / HOME / SAVE MAP, recordings). Preflight checks everything
+before anything moves. Black box to the SSD (PI_REC_ROOT in rover.conf). tools/depth_bench.py picks the depth setting.

@@ -18,7 +18,17 @@ import time
 import numpy as np
 
 
+def box(cx, cz, hx, hz):
+    return [((cx - hx, cz - hz), (cx + hx, cz - hz)), ((cx + hx, cz - hz), (cx + hx, cz + hz)),
+            ((cx + hx, cz + hz), (cx - hx, cz + hz)), ((cx - hx, cz + hz), (cx - hx, cz - hz))]
+
+
 def walls(args):
+    if args.world == "explore":   # 6 x 7 m room, a dividing wall with a gap, and two boxes
+        w = [((-3.0, 1.0), (3.0, 1.0)), ((3.0, 1.0), (3.0, -6.0)), ((3.0, -6.0), (-3.0, -6.0)), ((-3.0, -6.0), (-3.0, 1.0))]
+        w += [((-3.0, -3.0), (0.6, -3.0)), ((1.6, -3.0), (3.0, -3.0))]     # wall with a 1 m door on the right
+        w += box(-1.0, -1.5, 0.3, 0.3) + box(1.2, -4.8, 0.4, 0.25)
+        return w
     w = [((-2.0, 1.0), (2.0, 1.0)), ((2.0, 1.0), (2.0, -4.0)), ((2.0, -4.0), (-2.0, -4.0)), ((-2.0, -4.0), (-2.0, 1.0))]
     if args.box:   # 0.5 m wide box, 0.6 m ahead, slightly right of centre
         bx, bz, s = 0.05, -0.85, 0.25
@@ -45,6 +55,8 @@ def cast(W, x, z, ang, maxr=4.0):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--box", action="store_true")
+    ap.add_argument("--world", default="room", help="room | explore")
+    ap.add_argument("--tof-height", type=float, default=0.12)
     ap.add_argument("--invert-b", action="store_true", help="pretend the right motors are wired backwards")
     ap.add_argument("--vmax", type=float, default=0.8, help="m/s at 100%")
     ap.add_argument("--deadband", type=float, default=15, help="% below which wheels don't turn")
@@ -104,18 +116,31 @@ def main():
             arr = np.array(br, "<f4")
             out.sendto(b"S" + struct.pack("<q3fi", int(now * 1e9), x, z, yaw, len(arr)) + arr.tobytes(),
                        ("127.0.0.1", 5009))
-        if now - last_las > 0.04:                                  # 3 front lasers + side + cliff
+        if now - last_las > 0.066:                                 # front 8x8 (15 Hz) + left/right/back
             last_las = now
-            las = []
-            for bdeg in (-20, 0, 20):
-                r = cast(W, x, z, yaw + math.radians(bdeg), 1.2)
-                las.append(0.0 if r is None else r)
-            for bdeg in (-90, 90):
-                r = cast(W, x, z, yaw + math.radians(bdeg), 1.2)
-                las.append(0.0 if r is None else r)
-            las.append(0.08)                                       # cliff: floor 8 cm away
-            safe = 0 if any(0.03 < r < 0.15 for r in las[:3]) else 1
-            out.sendto(b"T" + struct.pack("<7f", *las, float(safe)), ("127.0.0.1", 5012))
+            zone = []
+            for r in range(8):
+                pitch = math.radians((3.5 - r) * 45 / 8)
+                for c in range(8):
+                    yo = math.radians((c - 3.5) * 45 / 8)
+                    wall = cast(W, x, z, yaw + yo, 4.0)
+                    d = wall / max(0.2, math.cos(pitch)) if wall is not None else None
+                    if pitch < 0:
+                        fl = args.tof_height / math.sin(-pitch)
+                        d = fl if d is None or fl < d else d
+                    zone.append(d * (1 + rng.normal(0, 0.01)) if d is not None and d < 4.0 else -1.0)
+            out.sendto(b"Z" + struct.pack("<64f", *zone), ("127.0.0.1", 5012))
+            fx, fz = math.sin(yaw), -math.cos(yaw)
+            rx, rz = math.cos(yaw), math.sin(yaw)
+            side = []
+            for ox, oz, a in ((x - .15 * fx - .12 * rx, z - .15 * fz - .12 * rz, yaw - math.pi / 2),
+                              (x - .15 * fx + .12 * rx, z - .15 * fz + .12 * rz, yaw + math.pi / 2),
+                              (x - .45 * fx, z - .45 * fz, yaw + math.pi)):
+                d = cast(W, ox, oz, a, 1.2)
+                side.append(0.0 if d is None else d)
+            mid = [v for rr in range(2, 6) for v in zone[rr * 8:rr * 8 + 8] if v > 0]
+            safe = 0 if any(v < 0.15 for v in mid) else 1
+            out.sendto(b"T" + struct.pack("<4f", *side, float(safe)), ("127.0.0.1", 5012))
         time.sleep(0.02)
     print(f"sim end: x={state['x']:.3f} z={state['z']:.3f} yaw={math.degrees(state['yaw']):.1f}")
 

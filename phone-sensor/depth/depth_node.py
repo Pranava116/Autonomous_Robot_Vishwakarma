@@ -38,6 +38,18 @@ STD = np.array([0.229, 0.224, 0.225], np.float32)
 
 
 # ----------------------------------------------------------------------------- packets
+def write_jpg(path, img, width=None):
+    """Atomic JPEG write (the web page never sees half a file)."""
+    if width and img.shape[1] > width:
+        img = cv2.resize(img, (width, int(img.shape[0] * width / img.shape[1])), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])
+    if ok:
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(buf.tobytes())
+        os.replace(tmp, path)
+
+
 def parse_image_packet(d):
     """'I' packet from the app -> dict, or None."""
     if len(d) < 69 or d[0:1] != b"I":
@@ -219,7 +231,9 @@ class DepthModel:
 class Latest:
     """Keeps only the newest frame: the model is slower than the phone, never build a queue."""
 
-    def __init__(self, port):
+    def __init__(self, port, forward=()):
+        self.forward = list(forward)            # every raw frame is also passed on here (black box recorder)
+        self.fsock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
         self.sock.bind(("0.0.0.0", port))
@@ -231,6 +245,11 @@ class Latest:
     def run(self):
         while True:
             d, _ = self.sock.recvfrom(65535)
+            for addr in self.forward:
+                try:
+                    self.fsock.sendto(d, addr)
+                except OSError:
+                    pass
             p = parse_image_packet(d)
             if p:
                 with self.lock:
@@ -303,23 +322,32 @@ class TofRx:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", port))
         self.lock = threading.Lock()
-        self.vals, self.t = None, 0.0
+        self.vals, self.t = None, 0.0          # old front lasers (tof3 / tof6)
+        self.zone, self.tz = None, 0.0         # front 8x8: 64 values
         threading.Thread(target=self.run, daemon=True).start()
 
     def run(self):
         while True:
-            d, _ = self.sock.recvfrom(256)
-            if d[:1] == b"T" and len(d) >= 5:
+            d, _ = self.sock.recvfrom(1024)
+            if d[:1] == b"Z" and len(d) >= 1 + 64 * 4:
+                v = np.frombuffer(d, "<f4", 64, 1).astype(np.float64)
+                with self.lock:
+                    self.zone, self.tz = v, time.time()
+            elif d[:1] == b"T" and len(d) >= 1 + 6 * 4:      # only old front lasers; sensors4 T = sides (not in view)
                 n = (len(d) - 1) // 4
                 v = np.frombuffer(d, "<f4", n, 1).astype(np.float64)
                 with self.lock:
                     self.vals, self.t = v, time.time()
 
     def latest(self, max_age):
+        """('zone', 64 values) if the 8x8 is live, else ('lasers', values), else (None, None)."""
         with self.lock:
-            if self.vals is None or time.time() - self.t > max_age:
-                return None
-            return self.vals.copy()
+            now = time.time()
+            if self.zone is not None and now - self.tz <= max_age:
+                return "zone", self.zone.copy()
+            if self.vals is not None and now - self.t <= max_age:
+                return "lasers", self.vals.copy()
+            return None, None
 
 
 TOF = None
@@ -350,6 +378,53 @@ def tof_anchors(t, R, K, w, h, dists, args):
         if zz[0] > 0.05 and 0 <= uu[0] < w and 0 <= vv[0] < h:
             out.append((float(uu[0]), float(vv[0]), float(zz[0]), i))
     return out
+
+
+def zone_anchors(t, R, K, w, h, zone, args):
+    """Front 8x8 -> (u, v, true depth along the camera axis, zone index) in this image.
+    Zone (row r, col c): row 0 = top, col 0 = left; each zone covers zone_deg x zone_deg."""
+    f = R @ np.array([0.0, 0.0, -1.0])
+    up = np.array([0.0, 1.0, 0.0])
+    r_ax = np.cross(f, up)
+    if np.linalg.norm(r_ax) < 1e-3:
+        return []
+    r_ax /= np.linalg.norm(r_ax)
+    u_ax = np.cross(r_ax, f)
+    origin = t - u_ax * args.tof_down
+    out = []
+    for i, d in enumerate(zone):
+        if not (0.03 < d < args.z_max):
+            continue
+        rr, cc = divmod(i, 8)
+        yb = np.radians((cc - 3.5) * args.zone_deg * args.tof_col_sign)
+        pb = np.radians((3.5 - rr) * args.zone_deg + args.tof_tilt)
+        dirv = np.cos(pb) * (np.cos(yb) * f + np.sin(yb) * r_ax) + np.sin(pb) * u_ax
+        uu, vv, zz = project((origin + d * dirv)[None, :], t, R, K)
+        if zz[0] > 0.05 and 0 <= uu[0] < w and 0 <= vv[0] < h:
+            out.append((float(uu[0]), float(vv[0]), float(zz[0]), i))
+    return out
+
+
+def fit_from_anchors(mz, min_spread):
+    """(model value, true depth) pairs -> (s, t) with model = s / z + t, dropping the worst 20%."""
+    if len(mz) < 4:
+        return None
+    mv = np.array([a for a, _ in mz])
+    zs = np.array([b for _, b in mz])
+    if zs.max() / zs.min() < min_spread:
+        return None
+    keep = np.ones(len(zs), bool)
+    for _ in range(2):
+        A = np.stack([1.0 / zs[keep], np.ones(keep.sum())], 1)
+        sf, tf = np.linalg.lstsq(A, mv[keep], rcond=None)[0]
+        if sf <= 0:
+            return None
+        pred = sf / np.maximum(mv - tf, 1e-6)
+        err = np.where(mv - tf > 0, np.abs(pred - zs) / zs, 9.0)
+        keep = err <= max(np.percentile(err, 80), 0.03)
+        if keep.sum() < 4:
+            break
+    return float(sf), float(tf)
 
 
 def patch_median(img, u, v, r, positive=True):
@@ -429,18 +504,27 @@ def process(pkt, model, args):
 
     # ---- laser ToF: true distances at a few spots
     anchors = []
-    vals = TOF.latest(0.4) if TOF is not None else None
-    if vals is not None:
-        res["tof_raw"] = vals
-        anchors = tof_anchors(t, R, K, w, h, vals, args)
-    r_px = K[0] * np.tan(np.radians(args.tof_patch_deg))
+    kind, vals = TOF.latest(0.4) if TOF is not None else (None, None)
+    if kind == "zone":
+        res["tof_raw"], res["tof_kind"] = vals, "zone"
+        anchors = zone_anchors(t, R, K, w, h, vals, args)
+        r_px = K[0] * np.tan(np.radians(min(args.tof_patch_deg, args.zone_deg / 2)))
+    else:
+        if kind == "lasers":
+            res["tof_raw"], res["tof_kind"] = vals, "lasers"
+            anchors = tof_anchors(t, R, K, w, h, vals, args)
+        r_px = K[0] * np.tan(np.radians(args.tof_patch_deg))
     res["tof_px"] = []
 
-    if st is None and anchors:                              # nothing else: lasers set the scale alone
+    many = len(anchors) >= args.z_min_anchors                # enough 8x8 zones: they set the scale
+    if anchors and (st is None or many):
         mz = [(patch_median(m, u, v, r_px, positive=False), z) for u, v, z, _ in anchors]
         mz = [(mv, z) for mv, z in mz if mv is not None]
         zs = np.array([z for _, z in mz]) if mz else np.zeros(0)
-        if len(mz) >= 2 and zs.max() / zs.min() > 1.08:      # different distances: fit scale + offset
+        fz = fit_from_anchors(mz, 1.12) if many else None
+        if fz is not None:
+            st = fz
+        elif st is None and len(mz) >= 2 and zs.max() / zs.min() > 1.08:   # few lasers: fit scale + offset
             A = np.stack([1.0 / zs, np.ones(len(zs))], 1)
             sf, tf = np.linalg.lstsq(A, np.array([mv for mv, _ in mz]), rcond=None)[0]
             if sf > 0:
@@ -458,7 +542,8 @@ def process(pkt, model, args):
         if st is not None:
             res["fit"] = (st[0], st[1], None, 0.0, 0.0)
             res["scale_state"] = "tof"
-            res["sources"] = [f"tof {len(mz)} only" + (" (approx)" if res.get("tof_approx") else "")]
+            res["sources"] = ([f"8x8 {len(mz)} zones"] if fz is not None else
+                              [f"tof {len(mz)} only" + (" (approx)" if res.get("tof_approx") else "")])
     if st is None:
         res["fit"] = None
         return res
@@ -570,7 +655,11 @@ def draw_radar(width, scan, max_r=4.0, height=230):
 def draw(res, fps, model_name):
     bgr = res["bgr"].copy()
     h, w = bgr.shape[:2]
-    for u, v, z, i, dm in res.get("tof_px", []):              # laser spots with true distance
+    many = len(res.get("tof_px", [])) > 8
+    for u, v, z, i, dm in res.get("tof_px", []):              # laser / 8x8 spots with true distance
+        if many:
+            cv2.circle(bgr, (int(u), int(v)), 5, (255, 0, 255), -1)
+            continue
         cv2.circle(bgr, (int(u), int(v)), 14, (255, 0, 255), 3)
         cv2.putText(bgr, f"{z:.2f}", (int(u) + 16, int(v) + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4)
         cv2.putText(bgr, f"{z:.2f}", (int(u) + 16, int(v) + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 0, 255), 2)
@@ -622,13 +711,20 @@ def draw(res, fps, model_name):
         src = " + ".join(res["sources"]) if res.get("sources") else "last good scale"
         kk = f"  laser fix x{res['tof_k']:.2f}" if res.get("tof_k") else ""
         tr = res.get("tof_raw")
-        lz = ("  lasers " + " ".join("--" if not (0.03 < x < 8) else f"{x:.2f}" for x in tr)) if tr is not None else "  lasers: none"
+        if tr is not None and res.get("tof_kind") == "zone":
+            good = [x for x in tr if 0.03 < x < 8]
+            lz = f"  8x8 {len(good)}/64" + (f" closest {min(good):.2f}" if good else "")
+        else:
+            lz = ("  lasers " + " ".join("--" if not (0.03 < x < 8) else f"{x:.2f}" for x in tr)) if tr is not None else "  lasers: none"
         line2 = f"scale: {src}{kk}{lz}  {fps:.1f} fps"
         col = (0, 220, 255) if held else (0, 255, 0)
     else:
         line1 = "NO SCALE: no ARCore dots / floor / laser hits"
         tr = res.get("tof_raw")
-        lz = ("lasers " + " ".join("--" if not (0.03 < x < 8) else f"{x:.2f}" for x in tr[:3])) if tr is not None else "lasers: NOT RECEIVED"
+        if tr is not None and res.get("tof_kind") == "zone":
+            lz = f"8x8 {sum(1 for x in tr if 0.03 < x < 8)}/64 zones"
+        else:
+            lz = ("lasers " + " ".join("--" if not (0.03 < x < 8) else f"{x:.2f}" for x in tr[:3])) if tr is not None else "lasers: NOT RECEIVED"
         line2 = (f"{lz}  ARCore dots {res['n_pts']}"
                  f"  floor: {'not visible' if res.get('floor_rejected') else ('on' if 'floor' in res else 'off (set --cam-height)')}"
                  f"  {fps:.1f} fps")
@@ -643,6 +739,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=os.path.join(HERE, "models", "depth_anything_v2_small.onnx"))
     ap.add_argument("--port", type=int, default=5008, help="camera frames from the phone")
+    ap.add_argument("--view-jpg", help="write the view as a JPEG here (headless / web page)")
+    ap.add_argument("--view-hz", type=float, default=3.0)
+    ap.add_argument("--fwd-img", default="", help="also pass every camera frame to host:port (black box recorder)")
     ap.add_argument("--viewer", default="127.0.0.1:5005", help="where to send depth points (phone_viewer)")
     ap.add_argument("--brain", default="127.0.0.1:5009", help="where to send scans (local_map.py)")
     ap.add_argument("--size", type=int, default=336, help="model input long side (multiple of 14)")
@@ -667,6 +766,11 @@ def main():
     ap.add_argument("--tof-max", type=float, default=2.0, help="ignore laser readings beyond this, m")
     ap.add_argument("--tof-patch-deg", type=float, default=5.0, help="image area compared with each laser")
     ap.add_argument("--tof-smooth", type=float, default=0.5, help="laser correction smoothing 0-1")
+    ap.add_argument("--zone-deg", type=float, default=45.0 / 8, help="8x8 zone size, deg")
+    ap.add_argument("--tof-tilt", type=float, default=0.0, help="8x8 tilt vs the camera, deg (+ up)")
+    ap.add_argument("--tof-col-sign", type=float, default=1.0, help="-1 if the 8x8 left/right is mirrored")
+    ap.add_argument("--z-max", type=float, default=4.0, help="ignore 8x8 readings beyond this, m")
+    ap.add_argument("--z-min-anchors", type=int, default=8, help="this many 8x8 zones in view = 8x8 sets the scale")
     ap.add_argument("--win", type=int, default=720, help="window width, px (smaller if it does not fit)")
     ap.add_argument("--scan-fov", type=float, default=80, help="scan width, deg")
     ap.add_argument("--scan-bin", type=float, default=2, help="scan resolution, deg")
@@ -691,13 +795,14 @@ def main():
         print("model not found:", args.model, "\nrun: python3 download_models.py")
         return
     model = DepthModel(args.model, args.size, args.threads)
-    rx = Latest(args.port)
+    rx = Latest(args.port, [(h, int(pt)) for h, pt in (x.split(":") for x in args.fwd_img.split(",") if x)])
     out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     vh, vp = args.viewer.split(":")
     bh, bp = args.brain.split(":")
     print(f"model {model.name_short}, waiting for camera frames on UDP {args.port} ...")
 
     fps, t_last, n = 0.0, time.time(), 0
+    t_view = 0.0
     while True:
         pkt = rx.take()
         if pkt is None:
@@ -720,6 +825,9 @@ def main():
             out.sendto(b"S" + struct.pack("<q3fi", pkt["ts"], sx, sz, syaw, len(brg))
                        + np.stack([brg, enc], 1).astype("<f4").tobytes(), (bh, int(bp)))
         n += 1
+        if args.view_jpg and time.time() - t_view > 1.0 / args.view_hz:   # headless: picture for the web page
+            t_view = time.time()
+            write_jpg(args.view_jpg, draw(res, fps, model.name_short), 640)
         if args.no_window:
             if time.time() - t_last > 2:
                 t_last = time.time()

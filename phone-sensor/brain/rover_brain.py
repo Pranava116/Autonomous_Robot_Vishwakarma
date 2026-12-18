@@ -7,7 +7,7 @@ Commands (type in this terminal, Enter):
   turn 90         turn in place 90 deg right (-90 = left)
   goto 1.5 -2     drive to x=1.5, z=-2 in the map (start point = 0,0; straight ahead at start = -z)
   home            drive back to the start point
-  explore         wander on its own, avoiding obstacles (stop with 'stop')
+  explore [min]   map the whole place on its own, then come home (default 10 min)
   calib           find out which way the motors spin (do this once, rover on the floor, 1 m free ahead)
   stop            stop now (also: Space in the window)
   quit
@@ -18,7 +18,10 @@ Motors : motor ESP32 over USB ("V <left%> <right%>"), found automatically. --sim
 Distance is measured by the phone (ARCore), so wheel slip does not fool it.
 """
 import argparse
+import csv
 import heapq
+import shutil
+import signal
 import json
 import math
 import os
@@ -35,6 +38,8 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import local_map as lm                                      # noqa: E402  (bird's-eye grid + drawing)
+import sensors as sn                                        # noqa: E402  (8x8 + side + back sensors)
+import lidar_view as lv                                     # noqa: E402  (LiDAR-style live map window)
 
 CALIB_FILE = os.path.join(HERE, "motor_calib.json")
 
@@ -57,10 +62,13 @@ class Inputs:
         self.pose = None              # (x, z, yaw)
         self.tracking = False
         self.t_pose = 0.0
-        self.lasers = None            # metres, [front-L, front-C, front-R, left, right, cliff]
+        self.zone = None              # front 8x8: 64 values, metres (-1 = no reading)
+        self.t_zone = 0.0
+        self.side = None              # [left, right, back] metres (0 = nothing, -1 = error)
         self.safe_line = None
-        self.t_las = 0.0
+        self.t_side = 0.0
         self.scans = queue.Queue()
+        self.t_scan = 0.0
         self.resets = 0
 
     def start(self, args):
@@ -97,20 +105,27 @@ class Inputs:
             _, x, z, yaw, n = struct.unpack_from("<q3fi", d, 1)
             br = np.frombuffer(d, "<f4", n * 2, 25).reshape(-1, 2).copy()
             self.scans.put(((x, z, yaw), br))
+            self.t_scan = time.time()
 
     def rx_laser(self, d):
-        if d[:1] != b"T":
-            return
-        v = np.frombuffer(d, "<f4", (len(d) - 1) // 4, 1).astype(float)
-        with self.lock:
-            self.lasers = v[:6]
-            self.safe_line = bool(v[6]) if len(v) >= 7 else None
-            self.t_las = time.time()
+        if d[:1] == b"Z" and len(d) >= 1 + 64 * 4:
+            v = np.frombuffer(d, "<f4", 64, 1).astype(float)
+            with self.lock:
+                self.zone, self.t_zone = v, time.time()
+        elif d[:1] == b"T" and len(d) >= 1 + 4 * 4:
+            v = np.frombuffer(d, "<f4", (len(d) - 1) // 4, 1).astype(float)
+            if len(v) == 4:                                       # sensors4: left, right, back, safe
+                with self.lock:
+                    self.side, self.safe_line, self.t_side = v[:3], bool(v[3]), time.time()
 
     def get(self):
         with self.lock:
             fresh = self.pose is not None and time.time() - self.t_pose < 0.5
-            las = self.lasers if time.time() - self.t_las < 0.5 else None
+            now = time.time()
+            las = dict(zone=self.zone if now - self.t_zone < 0.5 else None,
+                       side=self.side if now - self.t_side < 0.5 else None)
+            if las["zone"] is None and las["side"] is None:
+                las = None
             return self.pose, (self.tracking and fresh), las, self.safe_line
 
 
@@ -175,6 +190,17 @@ class SerialMotor:
     def get_status(self):
         with self.lock:
             return dict(self.status)
+
+
+class NoMotor:
+    """Viewing only: the motors are never touched."""
+
+    def send(self, text):
+        pass
+
+    def get_status(self):
+        return dict(armed=False, active=False, estop=False, fault=False, line_ok=True, a=0, b=0,
+                    reason="NO-MOTOR", t=time.time())
 
 
 class SimMotor:
@@ -273,6 +299,58 @@ class Brain:
             except (OSError, ValueError):
                 pass
         self.done_event = threading.Event()
+        self.trail = []                                          # where the rover has been (for the saved map)
+
+    def note_pose(self, pose):
+        if pose is not None and (not self.trail or math.hypot(pose[0] - self.trail[-1][0], pose[1] - self.trail[-1][1]) > 0.05):
+            self.trail.append(pose[:2])
+
+    def save_map(self, tag="map", fixed_name=False):
+        """Whole explored area as a picture: white = free, black = wall, grey = unknown, red = path."""
+        g = self.g
+        known = np.abs(g.L) > 0.4
+        if not known.any():
+            return None
+        ys, xs = np.where(known)
+        pad = 20
+        k0, k1 = max(0, ys.min() - pad), min(g.L.shape[0], ys.max() + pad)
+        i0, i1 = max(0, xs.min() - pad), min(g.L.shape[1], xs.max() + pad)
+        sub = g.L[k0:k1, i0:i1]
+        img = np.full(sub.shape + (3,), 150, np.uint8)
+        img[sub < -0.4] = (255, 255, 255)
+        img[sub > 0.8] = (20, 20, 20)
+        sc = 4
+        img = cv2.resize(img, None, fx=sc, fy=sc, interpolation=cv2.INTER_NEAREST)
+        to = lambda wx, wz: (int(((wx + g.o) / g.cell - i0) * sc), int(((wz + g.o) / g.cell - k0) * sc))
+        step = 0.5                                               # grid every 0.5 m, labels every 1 m (from the start point)
+        wx0, wx1 = i0 * g.cell - g.o, i1 * g.cell - g.o
+        wz0, wz1 = k0 * g.cell - g.o, k1 * g.cell - g.o
+        for gx in np.arange(math.ceil(wx0 / step) * step, wx1, step):
+            u = to(gx, 0)[0]
+            cv2.line(img, (u, 0), (u, img.shape[0]), (200, 160, 120) if abs(gx % 1) < 1e-6 else (220, 200, 180), 1)
+            if abs(gx % 1) < 1e-6:
+                cv2.putText(img, f"{gx:+.0f}m", (u + 2, img.shape[0] - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (150, 90, 40), 1)
+        for gz in np.arange(math.ceil(wz0 / step) * step, wz1, step):
+            v = to(0, gz)[1]
+            cv2.line(img, (0, v), (img.shape[1], v), (200, 160, 120) if abs(gz % 1) < 1e-6 else (220, 200, 180), 1)
+            if abs(gz % 1) < 1e-6:
+                cv2.putText(img, f"{-gz:+.0f}m", (2, v - 3), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (150, 90, 40), 1)
+        wall = (sub > 0.8)
+        wall_img = cv2.resize(wall.astype(np.uint8), None, fx=sc, fy=sc, interpolation=cv2.INTER_NEAREST)
+        img[wall_img > 0] = (20, 20, 20)                         # walls on top of the grid
+        if len(self.trail) > 1:
+            cv2.polylines(img, [np.array([to(*p) for p in self.trail], np.int32)], False, (0, 0, 230), 2)
+        cv2.circle(img, to(0.0, 0.0), 8, (0, 170, 0), -1)
+        cv2.putText(img, "start", (to(0.0, 0.0)[0] + 10, to(0.0, 0.0)[1]), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 120, 0), 1)
+        m_w = (i1 - i0) * g.cell
+        cv2.putText(img, f"MINUSZERO map  {m_w:.1f} x {(k1 - k0) * g.cell:.1f} m  ({time.strftime('%H:%M')})",
+                    (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 1)
+        os.makedirs(self.a.map_dir, exist_ok=True)
+        path = os.path.join(self.a.map_dir, f"{tag}.png" if fixed_name else f"{tag}_{time.strftime('%Y%m%d_%H%M%S')}.png")
+        cv2.imwrite(path, img)
+        if not fixed_name:
+            self.say(f"map saved: {path}")
+        return path
 
     def say(self, m):
         self.msg = m
@@ -291,17 +369,7 @@ class Brain:
                 else:
                     self.g.ray(x, z, ang, r, True, self.a.clear_max)
             self.g.clamp_and_fade(self.a.fade)
-        if pose is not None and las is not None:                 # front lasers straight into the map
-            x, z, yaw = pose
-            for i, ydeg in enumerate(self.a.tof_yaw[:3]):
-                r = las[i]
-                if r < 0:
-                    continue
-                ang = yaw + math.radians(ydeg)
-                if r == 0:
-                    self.g.ray(x, z, ang, self.a.laser_clear, False, self.a.laser_clear)
-                elif r < 2.0:
-                    self.g.ray(x, z, ang, r, True, 2.0)
+        sn.insert(self.g, pose, las, self.a)                     # 8x8 + side + back straight into the map
 
     # ---- motor output
     def drive(self, left, right):
@@ -322,10 +390,7 @@ class Brain:
         self.motor.send("V 0 0")
 
     def front_min(self, las):
-        if las is None:
-            return None
-        v = [r for r in las[:3] if 0.03 < r < 2.0]
-        return min(v) if v else None
+        return sn.front_min(las, self.a)
 
     # ---- commands
     def handle(self, line, pose):
@@ -338,7 +403,10 @@ class Brain:
                 self.mission = None
                 self.stop()
                 self.say("stopped")
+            elif c == "savemap":
+                self.save_map("map")
             elif c == "quit":
+                self.save_map("map")
                 self.mission = None
                 self.stop()
                 self.motor.send("STOP")
@@ -360,7 +428,10 @@ class Brain:
             elif c == "home":
                 self.start_mission(dict(kind="goto", target=(0.0, 0.0), start=pose[:2], dist=None, name="home"))
             elif c == "explore":
-                self.start_mission(dict(kind="explore", name="explore", t_end=time.time() + 600))
+                mins = float(p[1]) if len(p) > 1 else self.a.explore_min
+                self.start_mission(dict(kind="explore", name="explore", t_end=time.time() + 60 * mins,
+                                        target=None, start=pose[:2], dist=None, bad=[], spin=None,
+                                        home_after=self.a.explore_home))
             elif c == "calib":
                 self.start_mission(dict(kind="calib", name="calib", step=0, start=pose))
             else:
@@ -397,8 +468,12 @@ class Brain:
             return
         fmin = self.front_min(las)
         if time.time() < m["recover_until"]:                    # backing up after getting stuck
-            self.drive(-self.a.min_speed, -self.a.min_speed)
-            return
+            back = sn.side_dist(las, 2)
+            if back is not None and back < self.a.back_stop:
+                m["recover_until"] = 0.0                         # something behind: don't back into it
+            else:
+                self.drive(-self.a.min_speed, -self.a.min_speed)
+                return
 
         if m["kind"] == "turn":
             e = wrap(m["yaw"] - yaw)
@@ -413,33 +488,31 @@ class Brain:
             return self.calib_step(m, pose)
 
         if m["kind"] == "explore":
-            if time.time() > m["t_end"]:
-                self.finish("explore: time up")
-                return
-            word, ang, ahead, _ = lm.decide(self.g, pose, self.a)
-            if fmin is not None and fmin < self.a.stop_dist:
-                word, ang = "TURN AROUND", 180
-            if word == "STRAIGHT":
-                v = self.a.speed * (0.6 if ahead < self.a.slow_dist else 1.0)
-                self.drive(v, v)
-            elif word in ("STOP", "TURN AROUND"):
-                self.drive(self.a.turn_speed, -self.a.turn_speed)
-            else:
-                s = self.a.turn_speed
-                self.drive(s if ang > 0 else -s, -s if ang > 0 else s)
-            self.msg = f"explore: {word}"
-            return
+            return self.explore_step(m, pose, las, fmin)
 
         if m["kind"] == "reverse":
             moved = math.hypot(x - m["start"][0], z - m["start"][1])
             if moved >= m["dist"] - self.a.goal_tol:
                 self.finish(f"done: {m['name']} (moved {moved:.2f} m)")
                 return
+            back = sn.side_dist(las, 2)
+            if back is not None and back < self.a.back_stop:
+                self.finish(f"stopped reversing: something {back:.2f} m behind (moved {moved:.2f} m)")
+                return
             self.drive(-self.a.min_speed, -self.a.min_speed)
-            self.msg = f"reversing {moved:.2f}/{m['dist']:.2f} m (no rear sensors: careful)"
+            self.msg = f"reversing {moved:.2f}/{m['dist']:.2f} m" + (f", back clear {back:.2f} m" if back else "")
             return
 
         # ---- goto (also "move")
+        r = self.goto_step(m, pose, las, fmin)
+        if r == "done":
+            self.finish(f"done: {m['name']}  travelled {m['travelled']:.2f} m, {m['err'] * 100:.0f} cm from the target")
+        elif r is not None:
+            self.finish(r)
+
+    def goto_step(self, m, pose, las, fmin):
+        """Drive along a planned path to m['target']. Returns None (still going), 'done', or a failure text."""
+        x, z, yaw = pose
         tx, tz = m["target"]
         err = math.hypot(tx - x, tz - z)
         along_done = False
@@ -447,10 +520,10 @@ class Brain:
             sx, sz = m["start"]
             dx0, dz0 = tx - sx, tz - sz
             along_done = ((x - sx) * dx0 + (z - sz) * dz0) / max(1e-6, m["dist"]) >= m["dist"] - self.a.goal_tol
-        if err < self.a.goal_tol or (along_done and err < 0.25):
-            travelled = math.hypot(x - m["start"][0], z - m["start"][1])
-            self.finish(f"done: {m['name']}  travelled {travelled:.2f} m, {err * 100:.0f} cm from the target")
-            return
+        tol = m.get("tol", self.a.goal_tol)
+        if err < tol or (along_done and err < 0.25):
+            m["travelled"], m["err"] = math.hypot(x - m["start"][0], z - m["start"][1]), err
+            return "done"
         now = time.time()
         if self.path is None or now - m["last_plan"] > self.a.replan:
             m["last_plan"] = now
@@ -459,10 +532,9 @@ class Brain:
                 m["fails"] += 1
                 self.stop()
                 if m["fails"] > 6:
-                    self.finish("cannot find a way to the target: blocked")
-                else:
-                    self.msg = "no path yet: waiting for the map to clear"
-                return
+                    return "cannot find a way to the target: blocked"
+                self.msg = "no path yet: waiting for the map to clear"
+                return None
         # pure pursuit: aim at a point a little way along the path
         look = None
         for px, pz in self.path:
@@ -480,17 +552,34 @@ class Brain:
             self.g.L[max(0, k - 2):k + 3, max(0, i - 2):i + 3] = 3.0
             self.path = None
             self.msg = f"obstacle {fmin:.2f} m ahead: re-planning"
-            return
+            m["blocked"] = m.get("blocked", 0) + 1
+            if err < 0.45:                                       # target is right behind the obstacle
+                m["travelled"], m["err"] = math.hypot(x - m["start"][0], z - m["start"][1]), err
+                self.say(f"{m['name']}: something {fmin:.2f} m ahead sits on the target, stopping here")
+                return "done"
+            if m["blocked"] > 40:                                # 2 s stuck facing it: back off, try another way
+                m["blocked"] = 0
+                m["fails"] += 1
+                m["recover_until"] = now + 0.5
+                if m["fails"] > 6:
+                    return "blocked by an obstacle every way it tried"
+            return None
+        m["blocked"] = 0
         if abs(e) > math.radians(35):                            # big turn first, in place
             s = self.a.turn_speed
             self.drive(s if e > 0 else -s, -s if e > 0 else s)
             self.msg = f"{m['name']}: turning to the path ({math.degrees(e):+.0f} deg)"
-            return
+            return None
         v = self.a.speed
         if fmin is not None and fmin < self.a.slow_dist:
             v *= 0.6
         if err < 0.3:
             v *= 0.7
+        lft, rgt = sn.side_dist(las, 0), sn.side_dist(las, 1)      # keep off the walls
+        if lft is not None and lft < self.a.side_keep:
+            e += math.radians(15) * (1 - lft / self.a.side_keep)
+        if rgt is not None and rgt < self.a.side_keep:
+            e -= math.radians(15) * (1 - rgt / self.a.side_keep)
         k = self.a.k_steer * e
         self.drive(v + k, v - k)
         self.msg = f"{m['name']}: {err:.2f} m to go"
@@ -507,7 +596,109 @@ class Brain:
             self.path = None
             self.say("stuck: backing up and trying another way")
             if m["fails"] > 6:
-                self.finish("gave up: stuck too many times")
+                return "gave up: stuck too many times"
+        return None
+
+
+    # ---- exploration: drive to the edge of the unknown, again and again
+    def pick_frontier(self, pose, bad):
+        """Nearest worthwhile edge between mapped free space and unknown space, as a world point."""
+        g = self.g
+        x, z, _ = pose
+        W = int(self.a.explore_radius / g.cell)
+        ci, ck = g.idx(x, z)
+        i0, i1 = max(0, ci - W), min(g.L.shape[1], ci + W)
+        k0, k1 = max(0, ck - W), min(g.L.shape[0], ck + W)
+        sub = g.L[k0:k1, i0:i1]
+        free = (sub < -0.4).astype(np.uint8)
+        unknown = (np.abs(sub) <= 0.4).astype(np.uint8)
+        occ = (sub > 0.8).astype(np.uint8)
+        rad = max(1, int(round(self.a.inflate / g.cell)))
+        occ_inf = cv2.dilate(occ, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rad + 1, 2 * rad + 1)))
+        front = free & cv2.dilate(unknown, np.ones((3, 3), np.uint8)) & (1 - occ_inf)
+        n, lab, stats, cent = cv2.connectedComponentsWithStats(front, connectivity=8)
+        best, best_score = None, 1e9
+        for j in range(1, n):
+            area = stats[j, cv2.CC_STAT_AREA]
+            if area < self.a.frontier_min_cells:
+                continue
+            ys, xs = np.where(lab == j)
+            q = int(np.argmin((ys - cent[j][1]) ** 2 + (xs - cent[j][0]) ** 2))
+            wx = (i0 + xs[q] + 0.5) * g.cell - g.o
+            wz = (k0 + ys[q] + 0.5) * g.cell - g.o
+            d = math.hypot(wx - x, wz - z)
+            if d < 0.35 or any(math.hypot(wx - bx, wz - bz) < 0.6 for bx, bz in bad):
+                continue
+            rr = int(0.5 / g.cell)                               # real unknown area behind it, not a speck
+            cy, cx = ys[q], xs[q]
+            if unknown[max(0, cy - rr):cy + rr + 1, max(0, cx - rr):cx + rr + 1].mean() < self.a.frontier_unknown:
+                continue
+            score = d - 0.01 * area
+            if score < best_score:
+                best, best_score = (wx, wz), score
+        return best
+
+    def still_frontier(self, p):
+        i, k = self.g.idx(*p)
+        win = self.g.L[max(0, k - 3):k + 4, max(0, i - 3):i + 4]
+        return bool((np.abs(win) <= 0.4).any())
+
+    def end_explore(self, m, why, pose):
+        self.save_map("explore")
+        if m.get("home_after") and pose is not None and math.hypot(pose[0], pose[1]) > 0.3:
+            self.say(f"explore finished ({why}): going home")
+            self.start_mission(dict(kind="goto", target=(0.0, 0.0), start=pose[:2], dist=None,
+                                    name="home (explore finished)", tol=0.15))
+        else:
+            self.finish(f"explore finished: {why}")
+
+    def explore_step(self, m, pose, las, fmin):
+        x, z, yaw = pose
+        now = time.time()
+        if now > m["t_end"]:
+            return self.end_explore(m, "time up", pose)
+        if m["spin"] is not None:                                # look all around before giving up
+            sp = m["spin"]
+            sp["acc"] += abs(wrap(yaw - sp["last"]))
+            sp["last"] = yaw
+            if sp["acc"] >= 2 * math.pi * 0.95 or now > sp["t_end"]:
+                m["spin"], m["spun_at"] = None, (x, z)
+                self.stop()
+            else:
+                s = self.a.turn_speed * 0.8
+                self.drive(s, -s)
+                self.msg = f"explore: looking around ({math.degrees(sp['acc']):.0f} deg)"
+            return
+        if m["target"] is None:
+            tgt = self.pick_frontier(pose, m["bad"])
+            if tgt is None:
+                sa = m.get("spun_at")
+                if sa is None or math.hypot(x - sa[0], z - sa[1]) > 0.5:
+                    m["spin"] = dict(acc=0.0, last=yaw, t_end=now + 25)
+                    self.stop()
+                    return
+                return self.end_explore(m, "no unexplored edges left, map complete", pose)
+            m.update(target=tgt, start=(x, z), fails=0, last_plan=0.0, tol=0.25, t_target=now, t_check=now,
+                     stuck_ref=None, stuck_t=now)
+            self.path = None
+            self.say(f"explore: heading to unexplored edge at ({tgt[0]:.1f}, {tgt[1]:.1f}), "
+                     f"{math.hypot(tgt[0] - x, tgt[1] - z):.1f} m away")
+        r = self.goto_step(m, pose, las, fmin)
+        if r == "done":
+            m["bad"].append(m["target"])                         # been there: don't come back for it
+            m["target"] = None
+            return
+        if r is not None or now - m["t_target"] > self.a.frontier_timeout:
+            self.say(f"explore: giving up on that edge ({r or 'took too long'})")
+            m["bad"].append(m["target"])
+            m["target"] = None
+            self.stop()
+            return
+        if now - m["t_check"] > 2.0:                             # edge got mapped on the way: pick a new one
+            m["t_check"] = now
+            if not self.still_frontier(m["target"]):
+                m["target"] = None
+        self.msg = f"explore: {self.msg}"
 
     def calib_step(self, m, pose):
         """Drive both sides +speed for 0.8 s and see what the phone says happened."""
@@ -562,13 +753,129 @@ class Brain:
             pts = [to_px(px_, pz_) for px_, pz_ in [(x, z)] + self.path]
             cv2.polylines(img, [np.array(pts, np.int32)], False, (0, 200, 255), 2)
         m = self.mission
-        if m and "target" in m:
+        if m and m.get("target"):
             cv2.drawMarker(img, to_px(*m["target"]), (0, 0, 255), cv2.MARKER_TILTED_CROSS, 20, 3)
         cv2.rectangle(img, (0, 0), (px, 58), (0, 0, 0), -1)
         cv2.putText(img, (m["name"] if m else "IDLE"), (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7,
                     (0, 200, 255) if m else (200, 200, 200), 2)
         cv2.putText(img, self.msg[:70], (10, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (230, 230, 230), 1)
         return img
+
+
+WEB_COMMANDS = ("stop", "home", "savemap")                # the only things the web page may ask for
+
+
+def web_command_listener(port, q):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", port))
+    while True:
+        d, _ = s.recvfrom(256)
+        c = d.decode(errors="ignore").strip().lower()
+        if c in WEB_COMMANDS:
+            q.put(c)
+
+
+def write_jpg(path, img):
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])
+    if ok:
+        with open(path + ".tmp", "wb") as f:
+            f.write(buf.tobytes())
+        os.replace(path + ".tmp", path)
+
+
+def preflight_checks(b, inp, motor, args, sim):
+    """[(name, ok, detail)] : everything that must be fine before the rover may move."""
+    now = time.time()
+    pose, tracking, las, safe_line = inp.get()
+    out = [("phone position", bool(tracking), "TRACKING" if tracking else
+            ("no data from the phone" if pose is None else "not tracking: move it slowly, point at texture"))]
+    if not sim:
+        out.append(("depth from camera", now - inp.t_scan < 2.0,
+                    "ok" if now - inp.t_scan < 2.0 else "no depth scans (is depth_node running?)"))
+    zone = las.get("zone") if las else None
+    nz = int((zone > 0).sum()) if zone is not None else 0
+    out.append(("front 8x8", zone is not None, f"{nz}/64 zones" if zone is not None else "no data (sensor ESP32 / tof_bridge)"))
+    if zone is not None:                                     # does the floor sit where rover.conf says?
+        hs = []
+        for r in (6, 7):
+            pitch = math.radians((3.5 - r) * args.zone_deg + args.tof_tilt)
+            if pitch >= math.radians(-5):
+                continue
+            for c in range(8):
+                d = zone[r * 8 + c]
+                if 0.03 < d < 1.5:
+                    hs.append(d * math.sin(-pitch))
+        if len(hs) >= 6:
+            h = float(np.median(hs))
+            good = abs(h - args.tof_height) < 0.04
+            out.append(("8x8 height (info)", True if good else None,
+                        f"floor says {h:.2f} m, rover.conf says {args.tof_height:.2f} m" +
+                        ("" if good else "  -> fix CAM_HEIGHT / TOF_DOWN, or the floor looks like an obstacle")))
+    side = las.get("side") if las else None
+    for i, nm in enumerate(("left", "right", "back")):
+        ok = side is not None and side[i] >= 0
+        out.append((f"{nm} sensor", ok, "ok" if ok else ("no data" if side is None else "error: check its wires")))
+    st = motor.get_status()
+    fresh = now - st.get("t", 0) < 1.5
+    if isinstance(motor, NoMotor):
+        out.append(("motor ESP32", True, "not used (view only)"))
+    else:
+        out.append(("motor ESP32", fresh and not st.get("estop") and not st.get("fault"),
+                    "ok" if fresh and not st.get("estop") else ("not found on USB" if not fresh else f"{st.get('reason')}")))
+        out.append(("STOP wire", fresh and st.get("line_ok", False),
+                    "safe" if st.get("line_ok") else "says STOP (something close in front, or wire loose)"))
+    if args.rec_dir:
+        free = shutil.disk_usage(args.rec_dir).free / 1e9
+        out.append(("recording disk", free > args.min_free_gb, f"{free:.1f} GB free"))
+    return out
+
+
+def status_text(b, las):
+    fm = b.front_min(las)
+    sd = [sn.side_dist(las, i) for i in range(3)]
+    f = lambda v: "--" if v is None else f"{v:.2f}"
+    return f"front {f(fm)}  L {f(sd[0])}  R {f(sd[1])}  B {f(sd[2])} m   |  {b.msg}"
+
+
+class Recorder:
+    """Black box data: pose + every sensor + what the brain did, 10 times a second, as CSV."""
+
+    def __init__(self, folder):
+        os.makedirs(folder, exist_ok=True)
+        self.f = open(os.path.join(folder, "log.csv"), "a", newline="")
+        self.fz = open(os.path.join(folder, "zones.csv"), "a", newline="")
+        self.w, self.wz = csv.writer(self.f), csv.writer(self.fz)
+        if self.f.tell() == 0:
+            self.w.writerow(["time", "x", "y", "heading_deg", "tracking", "front_min", "left", "right", "back",
+                             "stop_line_safe", "motor_left", "motor_right", "mission", "status"])
+        if self.fz.tell() == 0:
+            self.wz.writerow(["time"] + [f"z{i}" for i in range(64)])
+        self.t = 0.0
+        self.n = 0
+
+    def write(self, pose, tracking, las, safe_line, b):
+        now = time.time()
+        if now - self.t < 0.1:
+            return
+        self.t = now
+        f = lambda v: "" if v is None else f"{v:.3f}"
+        sd = [sn.side_dist(las, i) for i in range(3)]
+        x, z, yaw = pose if pose is not None else (None, None, None)
+        m = b.mission
+        self.w.writerow([f"{now:.2f}", f(x), f(-z if z is not None else None),
+                         "" if yaw is None else f"{math.degrees(yaw):.1f}", int(bool(tracking)), f(b.front_min(las)),
+                         f(sd[0]), f(sd[1]), f(sd[2]), "" if safe_line is None else int(safe_line),
+                         b.last_cmd[0], b.last_cmd[1], m["name"] if m else "", b.msg])
+        if las is not None and las.get("zone") is not None:
+            self.wz.writerow([f"{now:.2f}"] + [f"{v:.3f}" for v in las["zone"]])
+        self.n += 1
+        if self.n % 50 == 0:
+            self.f.flush()
+            self.fz.flush()
+
+    def close(self):
+        self.f.close()
+        self.fz.close()
 
 
 def stdin_reader(q):
@@ -580,6 +887,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", action="store_true", help="drive sim_rover.py instead of the motor ESP32")
     ap.add_argument("--motor-port", help="motor ESP32 serial port (default: find it)")
+    ap.add_argument("--no-motor", action="store_true", help="viewing only: never talk to the motor ESP32")
     ap.add_argument("--pose-port", type=int, default=5015)
     ap.add_argument("--scan-port", type=int, default=5009)
     ap.add_argument("--laser-port", type=int, default=5012)
@@ -607,6 +915,26 @@ def main():
     ap.add_argument("--fade", type=float, default=0.995)
     ap.add_argument("--view", type=float, default=5.0)
     ap.add_argument("--no-window", action="store_true")
+    ap.add_argument("--rec-dir", help="black box: write log.csv, zones.csv and maps into this folder")
+    ap.add_argument("--view-m", type=float, default=6.0, help="map window shows this many metres across")
+    ap.add_argument("--view-jpg", help="headless: write the map picture here (web page)")
+    ap.add_argument("--view-hz", type=float, default=3.0)
+    ap.add_argument("--status-json", help="headless: write live status here (web page)")
+    ap.add_argument("--cmd-port", type=int, default=5019, help="web page sends stop / home / savemap here")
+    ap.add_argument("--preflight", action="store_true", help="check everything before any command runs")
+    ap.add_argument("--preflight-timeout", type=float, default=60)
+    ap.add_argument("--min-free-gb", type=float, default=2.0)
+    ap.add_argument("--log-every", type=float, default=0, help="print a status line every N s (headless)")
+    ap.add_argument("--back-stop", type=float, default=0.20, help="back sensor: stop reversing this close, m")
+    ap.add_argument("--side-keep", type=float, default=0.15, help="steer away from walls closer than this, m")
+    ap.add_argument("--explore-min", type=float, default=10, help="explore time limit, minutes")
+    ap.add_argument("--explore-home", type=int, default=1, help="1 = drive back to the start when done")
+    ap.add_argument("--explore-radius", type=float, default=8.0, help="look for unknown edges this far, m")
+    ap.add_argument("--frontier-min-cells", type=int, default=6, help="ignore edges smaller than this")
+    ap.add_argument("--frontier-unknown", type=float, default=0.2, help="edge needs this share of unknown around it")
+    ap.add_argument("--frontier-timeout", type=float, default=60, help="give up on one edge after s")
+    ap.add_argument("--map-dir", default=os.path.join(HERE, "..", "maps"), help="where saved maps go")
+    sn.add_args(ap)
     ap.add_argument("--script", help="commands separated by ';' (each waits for the previous to finish)")
     ap.add_argument("--exit-after-script", action="store_true")
     args = ap.parse_args()
@@ -614,30 +942,97 @@ def main():
 
     inp = Inputs()
     inp.start(args)
-    motor = SimMotor() if args.sim else SerialMotor(args.motor_port)
+    motor = SimMotor() if args.sim else (NoMotor() if args.no_motor else SerialMotor(args.motor_port))
     b = Brain(args, motor, inp)
     script = [c.strip() for c in args.script.split(";")] if args.script else []
-    if not script:
-        threading.Thread(target=stdin_reader, args=(b.cmd_q,), daemon=True).start()
+    threading.Thread(target=stdin_reader, args=(b.cmd_q,), daemon=True).start()   # you can always type
     print(__doc__.split("Inputs")[0])
     b.say(f"motor calibration: left inverted={b.inv['a']} right inverted={b.inv['b']}")
     last_draw = 0.0
+    view_m = args.view_m
+    rec = Recorder(args.rec_dir) if args.rec_dir else None
+    if args.rec_dir:
+        args.map_dir = args.rec_dir                              # maps go into the recording folder too
+    last_snap = time.time()
+    threading.Thread(target=web_command_listener, args=(args.cmd_port, b.cmd_q), daemon=True).start()
+    preflight_ok = not args.preflight
+    pf_t0, pf_last_print, pf_items = time.time(), 0.0, []
+    last_view = 0.0
+    if args.view_jpg:
+        os.makedirs(os.path.dirname(os.path.abspath(args.view_jpg)), exist_ok=True)
+    signal.signal(signal.SIGTERM, lambda *_: b.done_event.set())   # start script stopping: shut down cleanly
+    last_log = 0.0
     try:
         while not b.done_event.is_set():
             t0 = time.time()
             pose, tracking, las, safe_line = inp.get()
-            if script and b.mission is None and pose is not None and tracking:
+            if not preflight_ok and time.time() - pf_last_print > 1.0:
+                pf_last_print = time.time()
+                pf_items = preflight_checks(b, inp, motor, args, args.sim)
+                if all(ok is not False for _, ok, _ in pf_items):
+                    preflight_ok = True
+                    for nm, ok, det in pf_items:
+                        if ok is None:
+                            print(f"  [!! ] {nm:18s} {det}", flush=True)
+                    print("PREFLIGHT: all OK" + (f", starting: {'; '.join(script)}" if script else ""), flush=True)
+                else:
+                    print("\nPREFLIGHT (waiting, nothing will move yet):", flush=True)
+                    for nm, ok, det in pf_items:
+                        print(f"  [{'OK ' if ok else ('!! ' if ok is None else '-- ')}] {nm:18s} {det}", flush=True)
+                    if time.time() - pf_t0 > args.preflight_timeout:
+                        print(f"PREFLIGHT FAILED after {args.preflight_timeout:.0f} s: fix the [--] lines. "
+                              f"Not starting {script or 'anything'}. You can still type commands.", flush=True)
+                        script = []
+                        preflight_ok = True
+            if script and preflight_ok and b.mission is None and pose is not None and tracking:
                 b.handle(script.pop(0), pose)
             elif args.exit_after_script and not script and b.mission is None and args.script:
                 break
             while not b.cmd_q.empty():
                 b.handle(b.cmd_q.get(), pose)
             b.update_map(pose, las)
+            b.note_pose(pose)
+            if rec:
+                rec.write(pose, tracking, las, safe_line, b)
+                if time.time() - last_snap > 30:                 # map snapshot every 30 s
+                    last_snap = time.time()
+                    b.save_map("map_latest", fixed_name=True)
+            if args.log_every and time.time() - last_log > args.log_every:
+                last_log = time.time()
+                fm = b.front_min(las)
+                sd = [sn.side_dist(las, i) for i in range(3)]
+                f = lambda v: "--" if v is None else f"{v:.2f}"
+                ps = f"x {pose[0]:+.2f} z {pose[1]:+.2f} yaw {math.degrees(pose[2]):+4.0f}" if pose else "no pose"
+                print(f"[{time.strftime('%H:%M:%S')}] {ps} | front {f(fm)} L {f(sd[0])} R {f(sd[1])} B {f(sd[2])} "
+                      f"| cmd {b.last_cmd} | {b.msg}", flush=True)
             b.step(pose, tracking, las, safe_line)
+            if (args.view_jpg or args.status_json) and time.time() - last_view > 1.0 / args.view_hz:
+                last_view = time.time()
+                m = b.mission
+                if args.view_jpg and pose is not None:
+                    write_jpg(args.view_jpg, lv.render(b.g, pose, las, b.trail, b.path, (m or {}).get("target"),
+                                                       status_text(b, las), m["name"] if m else None, args, view_m, 640))
+                if args.status_json:
+                    st = dict(time=time.time(), mission=m["name"] if m else None, msg=b.msg,
+                              pose=None if pose is None else [round(pose[0], 3), round(-pose[1], 3),
+                                                              round(math.degrees(pose[2]), 1)],
+                              tracking=bool(tracking), status=status_text(b, las),
+                              preflight=[[nm, ok is not False, det] for nm, ok, det in pf_items],
+                              preflight_ok=preflight_ok, rec_dir=args.rec_dir)
+                    with open(args.status_json + ".tmp", "w") as f:
+                        json.dump(st, f)
+                    os.replace(args.status_json + ".tmp", args.status_json)
             if not args.no_window and pose is not None and time.time() - last_draw > 0.1:
                 last_draw = time.time()
-                cv2.imshow("MINUSZERO rover brain", b.render(pose))
+                m = b.mission
+                cv2.imshow("MINUSZERO map (LiDAR view)",
+                           lv.render(b.g, pose, las, b.trail, b.path, (m or {}).get("target"),
+                                     status_text(b, las), m["name"] if m else None, args, view_m))
                 k = cv2.waitKey(1) & 0xFF
+                if k in (ord("+"), ord("=")):
+                    view_m = max(2.0, view_m / 1.4)
+                elif k in (ord("-"), ord("_")):
+                    view_m = min(40.0, view_m * 1.4)
                 if k == ord(" "):
                     b.handle("stop", pose)
                 elif k == ord("q"):
@@ -647,6 +1042,10 @@ def main():
         pass
     b.stop()
     motor.send("STOP")
+    if b.trail:
+        b.save_map("map_final")
+    if rec:
+        rec.close()
     time.sleep(0.2)
 
 

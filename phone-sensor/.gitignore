@@ -1,0 +1,6 @@
+recordings/
+maps/*.png
+depth/models/
+__pycache__/
+*.pyc
+brain/motor_calib.json

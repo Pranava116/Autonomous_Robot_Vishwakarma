@@ -31,7 +31,7 @@ constexpr int STOP_IN = 27;            // from sensor ESP32 P23
 constexpr bool USE_STOP_LINE = true;   // set false to test motors without the sensor ESP32
 constexpr uint32_t RAMP_MS = 400, REST_MS = 1000;
 const char* AP_NAME = "MINUSZERO-ROVER";
-const char* AP_PASSWORD = "CHANGE_ME"; // Change for your own lab.
+const char* AP_PASSWORD = "Minuszero26"; // Change for your own lab.
 
 WebServer server(80);
 bool httpReady = false;
