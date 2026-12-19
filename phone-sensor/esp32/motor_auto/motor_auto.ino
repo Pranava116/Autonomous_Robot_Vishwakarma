@@ -27,7 +27,8 @@ constexpr int MAX_PWM_PERCENT = 100; // Full PWM only on a validated 12V motor r
 constexpr uint32_t PWM_HZ = 10000;
 constexpr uint8_t PWM_BITS = 8;
 constexpr uint32_t HEARTBEAT_MS = 400; // Web ping or USB V command must arrive this often.
-constexpr int STOP_IN = 27;            // from sensor ESP32 P23
+constexpr int STOP_IN = 27;            // from sensor ESP32 GPIO 27 (HIGH = safe)
+struct LineIn { char buf[48]; int len; };   // one line of text coming in (USB or Pi wires)
 constexpr bool USE_STOP_LINE = true;   // set false to test motors without the sensor ESP32
 constexpr uint32_t RAMP_MS = 400, REST_MS = 1000;
 const char* AP_NAME = "MINUSZERO-ROVER";
@@ -305,9 +306,14 @@ void handleDisarm() {
   stopLocked(s.estop?"ESTOP":s.fault?"PWM_FAULT":"STOPPED",true);
   xSemaphoreGive(motorLock); replyState(200);
 }
-// ---------------- USB commands from the rover brain ----------------
-char lineBuf[48];
-int lineLen = 0;
+// ---------------- commands from the rover brain ----------------
+// Two ways in, both work at the same time:
+//   USB cable (Serial)                       -> handy on the bench / from the Mac
+//   3 wires to the Pi (Serial2): ESP GPIO 4 = RX  <- Pi pin 8  (GPIO14 TX)
+//                                ESP GPIO 13 = TX -> Pi pin 10 (GPIO15 RX)
+//                                ESP GND          -- Pi pin 6  (GND)
+constexpr int PI_RX = 4, PI_TX = 13;
+LineIn usbIn = {{0}, 0}, piIn = {{0}, 0};
 uint32_t lastStatus = 0;
 
 void handleSerialLine(char* L) {
@@ -340,23 +346,31 @@ void handleSerialLine(char* L) {
   xSemaphoreGive(motorLock);
 }
 
-void serviceSerial() {
-  while (Serial.available()) {
-    char c = Serial.read();
+void readLines(Stream& in, LineIn& L) {
+  while (in.available()) {
+    char c = in.read();
     if (c == '\n' || c == '\r') {
-      if (lineLen) { lineBuf[lineLen] = 0; handleSerialLine(lineBuf); lineLen = 0; }
-    } else if (lineLen < (int)sizeof(lineBuf) - 1) {
-      lineBuf[lineLen++] = c;
+      if (L.len) { L.buf[L.len] = 0; handleSerialLine(L.buf); L.len = 0; }
+    } else if (L.len < (int)sizeof(L.buf) - 1) {
+      L.buf[L.len++] = c;
     } else {
-      lineLen = 0;                                     // garbage: drop the line
+      L.len = 0;                                       // garbage: drop the line
     }
   }
+}
+
+void serviceSerial() {
+  readLines(Serial, usbIn);
+  readLines(Serial2, piIn);
   if (motorLock && millis() - lastStatus >= 100) {
     lastStatus = millis();
     MotorState t;
     xSemaphoreTake(motorLock, portMAX_DELAY); t = s; xSemaphoreGive(motorLock);
-    Serial.printf("S,%d,%d,%d,%d,%d,%d,%d,%s\n", t.armed, t.active, t.estop, t.fault, lineOk(),
-                  t.appliedA, t.appliedB, t.reason);
+    char out[96];
+    snprintf(out, sizeof(out), "S,%d,%d,%d,%d,%d,%d,%d,%s\n", t.armed, t.active, t.estop, t.fault, lineOk(),
+             t.appliedA, t.appliedB, t.reason);
+    Serial.print(out);
+    Serial2.print(out);
   }
 }
 
@@ -365,6 +379,7 @@ void setup() {
   for (int pin : enablePins) { digitalWrite(pin, LOW); pinMode(pin,OUTPUT); }
   for (int pin : pwmPins) { digitalWrite(pin, LOW); pinMode(pin,OUTPUT); }
   Serial.begin(115200);
+  Serial2.begin(115200, SERIAL_8N1, PI_RX, PI_TX);   // wires to the Pi (no USB needed)
   pinMode(STOP_IN, INPUT_PULLDOWN);       // unplugged = LOW = stop
   bool ok=true;
   for (int pin : pwmPins) { bool attached=ledcAttach(pin,PWM_HZ,PWM_BITS); ok &= attached; if(attached)ok &= ledcWrite(pin,0); }

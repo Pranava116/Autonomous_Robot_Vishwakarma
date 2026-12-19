@@ -461,6 +461,10 @@ class Brain:
             self.stop()
             self.msg = "waiting: phone tracking lost (go slow, point at textured stuff)"
             return
+        if las is None or las.get("zone") is None:                # sensor ESP32 silent: never drive blind
+            self.stop()
+            self.msg = "waiting: no data from the sensor ESP32 (press its EN button / check its USB)"
+            return
         x, z, yaw = pose
         st = self.motor.get_status()
         if st.get("estop") or st.get("fault"):
@@ -775,6 +779,19 @@ def web_command_listener(port, q):
             q.put(c)
 
 
+def shell_command_listener(port, q):
+    """Any terminal command (move 1, turn 90, calib, stop...) from ./cmd.sh in a second SSH window.
+    Bound to 127.0.0.1 only, so only someone logged in on the Pi can send these."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind(("127.0.0.1", port))
+    while True:
+        d, _ = s.recvfrom(256)
+        c = d.decode(errors="ignore").strip()
+        if c:
+            print(f"\n>> {c}   (from cmd.sh)", flush=True)
+            q.put(c)
+
+
 def write_jpg(path, img):
     ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])
     if ok:
@@ -929,6 +946,7 @@ def main():
     ap.add_argument("--view-hz", type=float, default=3.0)
     ap.add_argument("--status-json", help="headless: write live status here (web page)")
     ap.add_argument("--cmd-port", type=int, default=5019, help="web page sends stop / home / savemap here")
+    ap.add_argument("--shell-port", type=int, default=5021, help="./cmd.sh sends any terminal command here")
     ap.add_argument("--preflight", action="store_true", help="check everything before any command runs")
     ap.add_argument("--preflight-timeout", type=float, default=60)
     ap.add_argument("--min-free-gb", type=float, default=2.0)
@@ -963,6 +981,7 @@ def main():
         args.map_dir = args.rec_dir                              # maps go into the recording folder too
     last_snap = time.time()
     threading.Thread(target=web_command_listener, args=(args.cmd_port, b.cmd_q), daemon=True).start()
+    threading.Thread(target=shell_command_listener, args=(args.shell_port, b.cmd_q), daemon=True).start()
     preflight_ok = not args.preflight
     pf_t0, pf_last_print, pf_items = time.time(), 0.0, []
     last_view = 0.0

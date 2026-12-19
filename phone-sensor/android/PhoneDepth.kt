@@ -21,17 +21,24 @@ class PhoneDepth(ctx: Context, asset: String, private val longSide: Int) : AutoC
     val info: String
 
     init {
-        val opts = OrtSession.SessionOptions()
-        opts.setIntraOpNumThreads(4)
-        opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-        var ep = "cpu"
-        try {
-            opts.addXnnpack(mapOf("intra_op_num_threads" to "4"))
-            ep = "xnnpack"
-        } catch (_: Throwable) {
-        }
         val bytes = ctx.assets.open(asset).use { it.readBytes() }
-        session = env.createSession(bytes, opts)
+        // XNNPACK first (faster when every layer is supported); this model's Resize layer is not,
+        // so if the session fails to load, fall back to the normal CPU engine.
+        var ep = "xnnpack"
+        val s: OrtSession = try {
+            val o = OrtSession.SessionOptions()
+            o.setIntraOpNumThreads(1)                   // XNNPACK has its own thread pool
+            o.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            o.addXnnpack(mapOf("intra_op_num_threads" to "4"))
+            env.createSession(bytes, o)
+        } catch (_: Throwable) {
+            ep = "cpu"
+            val o = OrtSession.SessionOptions()
+            o.setIntraOpNumThreads(4)
+            o.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            env.createSession(bytes, o)
+        }
+        session = s
         inputName = session.inputNames.first()
         info = "$asset $longSide px ($ep)"
     }

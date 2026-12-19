@@ -13,6 +13,7 @@
 //   Z,<ms>,<64 values>                     front 8x8 in mm, row 0 = top, col 0 = left; -1 = no target
 //   # ...                                  info
 #include <Wire.h>
+#include <esp_task_wdt.h>
 #include <VL53L0X.h>
 #include <SparkFun_VL53L5CX_Library.h>
 
@@ -44,6 +45,7 @@ void use(int i) {
   Wire.end();
   Wire.begin(SDA_PIN[i], SCL_PIN[i]);
   Wire.setClock(400000);
+  Wire.setTimeOut(50);                             // a stuck sensor can't hang the bus forever
 }
 
 bool startSide(int i) {
@@ -59,6 +61,7 @@ uint32_t lastTry8 = 0;
 bool start8() {                                  // the 8x8 sometimes needs a second try
   for (int k = 0; k < 3 && !ok8; k++) {
     if (k) { Serial.println("# front 8x8 retry"); delay(300); }
+    esp_task_wdt_reset();                          // each try takes ~10 s, don't let the watchdog fire
     ok8 = imager.begin(0x29, Wire1);
   }
   if (ok8) {
@@ -86,6 +89,14 @@ void setup() {
   Serial.println("# front 8x8 starting, ~10 s");
   start8();
   for (int i = 0; i < 64; i++) z[i] = -1;
+  // watchdog: if the loop ever freezes (stuck I2C bus etc.) for 20 s, the ESP32 restarts itself
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  esp_task_wdt_config_t wdt = { .timeout_ms = 20000, .idle_core_mask = 0, .trigger_panic = true };
+  esp_task_wdt_reconfigure(&wdt);
+#else
+  esp_task_wdt_init(20, true);
+#endif
+  esp_task_wdt_add(NULL);
 }
 
 void readSides() {
@@ -128,6 +139,7 @@ bool read8() {
 }
 
 void loop() {
+  esp_task_wdt_reset();                              // "still alive"
   readSides();
   if (!ok8 && millis() - lastTry8 > 15000) start8();   // keep trying every 15 s
   bool fresh8 = read8();
