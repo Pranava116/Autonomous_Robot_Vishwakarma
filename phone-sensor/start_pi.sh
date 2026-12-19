@@ -30,6 +30,7 @@ BRAIN=(--no-window --log-every 2 --preflight --rec-dir "$REC" --view-jpg "$VIEW/
        --tof-height "$TOF_HEIGHT" --tof-tilt "$TOF_TILT" --tof-col-sign "$TOF_COL_SIGN"
        --side-back "$SIDE_BACK" --side-half "$SIDE_HALF" --back-off "$BACK_OFF"
        --speed "$SPEED" --turn-speed "$TURN_SPEED" --min-speed "$MIN_SPEED" --explore-min "$EXPLORE_MIN")
+BRAIN+=(--side-min "${SIDE_MIN:-0}" --use-side "${USE_SIDE:-1}")                    # ignore side/back readings closer than this (rover's own body)
 if [ -n "${MOTOR_PORT:-}" ]; then BRAIN+=(--motor-port "$MOTOR_PORT"); fi   # e.g. /dev/ttyAMA0 when the motor ESP is on the Pi's GPIO wires
 
 cleanup() {

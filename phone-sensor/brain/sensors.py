@@ -24,6 +24,10 @@ def add_args(ap):
     g.add_argument("--side-half", type=float, default=0.12, help="side sensors this far left/right of centre, m")
     g.add_argument("--back-off", type=float, default=0.45, help="back sensor this far behind the phone, m")
     g.add_argument("--side-range", type=float, default=1.2, help="side/back sensors: max trusted range, m")
+    g.add_argument("--use-side", type=int, default=1,
+                   help="0 = ignore the left/right/back sensors, map with the front 8x8 + camera only")
+    g.add_argument("--side-min", type=float, default=0.0,
+                   help="side/back readings closer than this are the rover's own body/wires: ignored, m")
     g.add_argument("--hole-check", type=int, default=1, help="1 = 8x8 bottom rows watch for holes in the floor")
 
 
@@ -86,7 +90,7 @@ def insert(g, pose, las, a):
                 free = [p[1] for p in col if p[3] in ("floor", "over")]
                 reach = min(max(free), 2.5) if free else 1.0
                 g.ray(x, z, ang, reach, False, reach)
-    side = las.get("side")
+    side = las.get("side") if a.use_side else None
     if side is not None:
         fx, fz = _fwd(yaw)
         rx, rz = _right(yaw)
@@ -96,8 +100,8 @@ def insert(g, pose, las, a):
             (x - a.back_off * fx, z - a.back_off * fz, yaw + math.pi),
         ]
         for (ox, oz, ang), d in zip(mounts, side):
-            if d < 0:
-                continue
+            if d < 0 or (0 < d < a.side_min):
+                continue                                     # error, or the sensor seeing the rover itself
             if d == 0 or d > a.side_range:
                 g.ray(ox, oz, ang, 0.8, False, 0.8)
             else:
@@ -121,9 +125,13 @@ def front_min(las, a, half_width=None):
     return best
 
 
+SIDE_MIN = 0.0                                               # set from --side-min at start
+USE_SIDE = True                                              # set from --use-side at start
+
+
 def side_dist(las, i):
     """0 = left, 1 = right, 2 = back. Metres, None = nothing / no data."""
-    if las is None or las.get("side") is None:
+    if not USE_SIDE or las is None or las.get("side") is None:
         return None
     d = las["side"][i]
-    return d if d > 0 else None
+    return d if d > max(0.0, SIDE_MIN) else None

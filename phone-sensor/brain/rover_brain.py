@@ -830,6 +830,9 @@ def preflight_checks(b, inp, motor, args, sim):
                         ("" if good else "  -> fix CAM_HEIGHT / TOF_DOWN, or the floor looks like an obstacle")))
     side = las.get("side") if las else None
     for i, nm in enumerate(("left", "right", "back")):
+        if not args.use_side:
+            out.append((f"{nm} sensor", True, "OFF (USE_SIDE=0 in rover.conf): front 8x8 + camera only"))
+            continue
         ok = side is not None and side[i] >= 0
         out.append((f"{nm} sensor", ok, "ok" if ok else ("no data" if side is None else "error: check its wires")))
     st = motor.get_status()
@@ -965,6 +968,8 @@ def main():
     ap.add_argument("--exit-after-script", action="store_true")
     args = ap.parse_args()
     args.tof_yaw = [float(v) for v in args.tof_yaw.split(",")]
+    sn.SIDE_MIN = args.side_min
+    sn.USE_SIDE = bool(args.use_side)
 
     inp = Inputs()
     inp.start(args)
