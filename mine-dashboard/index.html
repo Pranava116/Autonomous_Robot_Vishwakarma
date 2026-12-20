@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MINUSZERO | Mine Safety &amp; Rescue Rover</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230d1014'/%3E%3Cpath d='M16 5 27 26H5z' fill='%23f59e0b'/%3E%3Crect x='14.5' y='12' width='3' height='8' fill='%230d1014'/%3E%3Crect x='14.5' y='21.5' width='3' height='3' fill='%230d1014'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <h1>MINUSZERO <span class="sep">|</span> <span class="sub">Mine Safety &amp; Rescue Rover</span></h1>
+  <div class="controls">
+    <div class="seg" role="group" aria-label="Data source">
+      <button id="modeDemo" type="button">DEMO</button>
+      <button id="modeLive" type="button">LIVE</button>
+    </div>
+    <span id="demoBadge" class="pill pill-demo">DEMO DATA (simulated)</span>
+    <span id="liveBadge" class="pill pill-off" hidden>LIVE: connecting…</span>
+    <label id="speedWrap" class="speed">Sim speed
+      <select id="simSpeed">
+        <option value="1">1×</option><option value="2">2×</option><option value="5">5×</option><option value="10">10×</option>
+      </select>
+    </label>
+    <button id="alarmBtn" type="button" class="btn">Alarm: ON</button>
+    <button id="settingsBtn" type="button" class="btn" aria-expanded="false">Settings</button>
+  </div>
+</header>
+
+<section id="settings" class="settings" hidden>
+  <label for="piUrl">Rover Pi address (LIVE mode)</label>
+  <div class="row">
+    <input id="piUrl" type="url" spellcheck="false" autocomplete="off">
+    <button id="piSave" type="button" class="btn btn-primary">Save</button>
+    <button id="piReset" type="button" class="btn">Default</button>
+  </div>
+  <p class="hint">The page reads <code>/status.json</code> and <code>/view/lidar.jpg</code> from this address every <span id="pollMs"></span> ms. Thresholds are in <code>config.js</code>.</p>
+</section>
+
+<section id="banner" class="banner lvl-none" aria-live="polite">
+  <div class="banner-main"><span class="banner-title">AIR</span><span id="bannerLevel" class="banner-level">…</span></div>
+  <div id="bannerReason" class="banner-reason"></div>
+</section>
+
+<section id="gasGrid" class="gas-grid" aria-label="Gas monitor"></section>
+
+<main class="layout">
+  <section class="panel map-panel">
+    <div class="panel-head">
+      <h2 id="mapTitle">Cave map</h2>
+      <div class="map-tools">
+        <button id="mapFollow" type="button" class="btn small" aria-pressed="true">Follow rover</button>
+        <button id="mapFit" type="button" class="btn small">Fit</button>
+        <button id="mapZoomIn" type="button" class="btn small" aria-label="Zoom in">+</button>
+        <button id="mapZoomOut" type="button" class="btn small" aria-label="Zoom out">−</button>
+      </div>
+    </div>
+    <div class="map-wrap">
+      <canvas id="map"></canvas>
+      <div id="mapNote" class="map-note" hidden></div>
+    </div>
+    <div id="mapLegend" class="legend">
+      <span><i class="sw sw-safe"></i>path, air safe</span>
+      <span><i class="sw sw-warn"></i>warning</span>
+      <span><i class="sw sw-danger"></i>danger</span>
+      <span><i class="sw sw-wall"></i>wall</span>
+      <span><i class="sw sw-person"></i>person found</span>
+      <span class="muted">drag to pan · wheel / pinch to zoom</span>
+    </div>
+  </section>
+
+  <aside class="side">
+    <section class="panel">
+      <div class="panel-head"><h2>Rover</h2><span id="roverState" class="muted small-text"></span></div>
+      <dl class="stats">
+        <div><dt>Speed</dt><dd><span id="spdMs">–</span> <small>m/s</small> · <span id="spdKmh">–</span> <small>km/h</small></dd></div>
+        <div><dt>Distance travelled</dt><dd><span id="distT">–</span> <small>m</small></dd></div>
+        <div><dt>Time running</dt><dd id="runT">–</dd></div>
+        <div><dt>From entrance</dt><dd><span id="distE">–</span> <small>m</small></dd></div>
+        <div><dt>Heading</dt><dd><span id="hdg">–</span><small class="muted"> (0° = start direction)</small></dd></div>
+        <div><dt>Position</dt><dd id="pos">–</dd></div>
+        <div><dt>Battery</dt><dd id="batt" class="muted">no sensor</dd></div>
+      </dl>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>People found</h2><span id="peopleCount" class="count">0</span></div>
+      <ul id="people" class="people"></ul>
+    </section>
+  </aside>
+</main>
+
+<section class="panel log-panel">
+  <div class="panel-head"><h2>Event log</h2><button id="logClear" type="button" class="btn small">Clear</button></div>
+  <ol id="log" class="log"></ol>
+</section>
+
+<footer class="foot">Thresholds and their sources: <code>config.js</code> and README.md. This page is a monitor, not a certified gas detector.</footer>
+
+<script src="config.js"></script>
+<script src="sim.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

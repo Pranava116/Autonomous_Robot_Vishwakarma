@@ -76,6 +76,10 @@ def human(n):
     return f"{n:.1f} TB"
 
 
+# lets other pages (e.g. mine-dashboard/) read /status.json and /view/*.jpg
+CORS = {"Access-Control-Allow-Origin": "*"}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -100,18 +104,18 @@ class Handler(BaseHTTPRequestHandler):
         if u.path.startswith("/view/"):
             name = os.path.basename(u.path)
             if name not in ("depth.jpg", "lidar.jpg", "phone.jpg"):
-                return self.send(404, "no")
+                return self.send(404, "no", extra=CORS)
             try:
                 with open(os.path.join(a.view_dir, name), "rb") as f:
-                    return self.send(200, f.read(), "image/jpeg")
+                    return self.send(200, f.read(), "image/jpeg", CORS)
             except OSError:
-                return self.send(404, "not yet")
+                return self.send(404, "not yet", extra=CORS)
         if u.path == "/status.json":
             try:
                 with open(os.path.join(a.view_dir, "status.json")) as f:
-                    return self.send(200, f.read(), "application/json")
+                    return self.send(200, f.read(), "application/json", CORS)
             except OSError:
-                return self.send(200, json.dumps({}), "application/json")
+                return self.send(200, json.dumps({}), "application/json", CORS)
         if u.path == "/recordings":
             return self.send(200, self.rec_html(), "text/html; charset=utf-8")
         if u.path.startswith("/rec/"):
